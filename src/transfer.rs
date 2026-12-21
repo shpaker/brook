@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 use std::io::SeekFrom;
-use std::ops::Range;
 use std::sync::Arc;
 use std::time::{
     Duration,
@@ -24,6 +23,7 @@ use tokio::io::{
 };
 use tokio::sync::{
     Semaphore,
+    SemaphorePermit,
     mpsc,
     oneshot,
     watch,
@@ -87,48 +87,58 @@ impl Transfer {
         let res = self.download(job, policy, restart).await;
         self.send(Event::End(res))
     }
-    async fn download(&self, job: Job, policy: Policy, restart: bool) -> Result<u64> {
-        let d = job.view;
-        let old = job.partial.filter(|_| !restart);
-        if let Some(p) = old.as_ref() {
-            let check = p.clone();
-            let stop = self.stop.subscribe();
-            tokio::task::spawn_blocking(move || files::verify(&check, d.total, &stop))
-                .await?
-                .map_err(|e| e.context(files::InvalidPartial))?;
-            if p.complete
-                || p.plan
-                    .is_some_and(|plan| plan.count() as usize == p.saved.len())
-            {
-                return Ok(d.total.unwrap_or(d.bytes));
-            }
-            if p.plan.is_none() {
-                return Err(Changed.into());
-            }
-        }
+    async fn verify(&self, mut part: PartialFile, total: Option<u64>) -> Result<PartialFile> {
+        let stop = self.stop.subscribe();
+        tokio::task::spawn_blocking(move || {
+            files::verify(&mut part, total, &stop).context(files::InvalidPartial)?;
+            Ok(part)
+        })
+        .await?
+    }
 
-        let mut tries = 0;
-        let (mut probe, permit) = loop {
-            let permit = self
-                .interruptible(async { Ok(self.slots.acquire().await?) })
-                .await?;
-            match self
-                .interruptible(http::inspect(&self.client, &d.url))
-                .await
-            {
-                Ok(probe) => break (probe, permit),
-                Err(e) if http::transient(&e) && tries + 1 < ATTEMPTS => {
+    async fn acquire(&self) -> Result<SemaphorePermit<'_>> {
+        self.interruptible(async { Ok(self.slots.acquire().await?) })
+            .await
+    }
+
+    async fn probe(&self, url: &str) -> Result<(http::Probe, SemaphorePermit<'_>)> {
+        for attempt in 0..ATTEMPTS {
+            let permit = self.acquire().await?;
+            match self.interruptible(http::inspect(&self.client, url)).await {
+                Ok(probe) => return Ok((probe, permit)),
+                Err(e) if http::transient(&e) && attempt + 1 < ATTEMPTS => {
                     drop(permit);
-                    self.delay(0, tries).await?;
-                    tries += 1;
+                    self.delay(0, attempt).await?;
                 }
                 Err(e) => return Err(e),
             }
-        };
+        }
+        unreachable!()
+    }
+
+    async fn download(&self, job: Job, policy: Policy, restart: bool) -> Result<u64> {
+        let d = job.view;
+        let mut old = job.partial;
+        if !restart && let Some(part) = old.take() {
+            let part = self.verify(part, d.total).await?;
+            if part.is_complete() {
+                return d.total.context("Missing file size");
+            }
+            if part.plan.is_none() {
+                return Err(Changed.into());
+            }
+            old = Some(part);
+        }
+
+        let (probe, permit) = self.probe(&d.url).await?;
         let total = probe.total;
-        let name = if old.is_some() { d.name } else { probe.name };
-        let fresh = old.is_none();
-        let p = if let Some(part) = old {
+        let fresh = restart || old.is_none();
+        let name = if fresh { probe.name } else { d.name };
+        let single = restart
+            && old.as_ref().is_some_and(|p| {
+                p.single_on_restart && p.source == probe.source && p.etag == probe.etag
+            });
+        let p = if let Some(part) = old.filter(|_| !restart) {
             if part.source != probe.source
                 || part.etag.is_none()
                 || part.etag != probe.etag
@@ -139,7 +149,7 @@ impl Transfer {
             part
         } else {
             let plan = total
-                .filter(|_| probe.etag.is_some())
+                .filter(|_| !single && probe.etag.is_some())
                 .map(|n| Plan::new(n, policy))
                 .transpose()?
                 .filter(|p| p.count() > 1);
@@ -155,6 +165,7 @@ impl Transfer {
                 plan,
                 saved: BTreeMap::new(),
                 complete: false,
+                single_on_restart: false,
             }
         };
         let (tx, rx) = oneshot::channel();
@@ -165,92 +176,87 @@ impl Transfer {
             }
             anyhow::bail!("Could not prepare download")
         }
-        let Some(plan) = p.plan else {
-            if total == Some(0) {
-                return Ok(0);
-            }
-            let mut first = probe.full.take();
-            let mut permit = Some(permit);
-            for attempt in 0..ATTEMPTS {
-                let slot = match permit.take() {
-                    Some(p) => p,
-                    None => {
-                        self.interruptible(async { Ok(self.slots.acquire().await?) })
-                            .await?
-                    }
-                };
-                self.send(Event::Progress(0, 0));
-                let mut written = 0;
-                let result = self
-                    .receive(&p, 0, None, total, first.take(), &mut written)
-                    .await;
-                drop(slot);
-                match result {
-                    Ok(_) => return Ok(written),
-                    Err(e) if written == 0 && http::transient(&e) && attempt + 1 < ATTEMPTS => {
-                        self.delay(0, attempt).await?
-                    }
-                    Err(e) => {
-                        self.send(Event::Progress(0, written));
-                        return Err(e);
-                    }
-                }
-            }
-            unreachable!()
-        };
-        drop(permit);
+        if let Some(plan) = p.plan {
+            drop(permit);
+            self.chunks(p, plan).await
+        } else if total == Some(0) {
+            Ok(0)
+        } else {
+            // A 200 response to the probe already contains the full file.
+            let (len, _) = self
+                .request(&p, 0, total, Some((permit, probe.full)))
+                .await?;
+            Ok(len)
+        }
+    }
+
+    async fn chunks(&self, mut p: PartialFile, plan: Plan) -> Result<u64> {
         let mut pending = (0..plan.count()).filter(|i| !p.saved.contains_key(i));
         let concurrency = plan.parallelism(plan.count() as usize - p.saved.len());
-        if concurrency == 0 {
-            return Ok(plan.total);
-        }
         let mut requests = FuturesUnordered::new();
+        let mut received = Vec::new();
         for i in pending.by_ref().take(concurrency) {
-            requests.push(self.part(&p, plan, i));
+            requests.push(self.part(&p, i));
         }
         while let Some(result) = requests.next().await {
-            if let Err(e) = result {
-                // Dropping another worker mid-write can leave blocking file operations running.
-                self.stop.send_replace(true);
-                while requests.next().await.is_some() {}
-                return Err(e);
+            match result {
+                Ok(chunk) => received.push(chunk),
+                Err(e) => {
+                    // Drain active writes before announcing that the file has stopped.
+                    self.stop.send_replace(true);
+                    while requests.next().await.is_some() {}
+                    return Err(e);
+                }
             }
             if let Some(i) = pending.next() {
-                requests.push(self.part(&p, plan, i));
+                requests.push(self.part(&p, i));
             }
         }
+        drop(requests);
+        p.saved.extend(received);
+        self.verify(p, Some(plan.total)).await?;
         Ok(plan.total)
     }
-    async fn part(&self, p: &PartialFile, plan: Plan, i: u32) -> Result<()> {
-        let range = plan.range(i).context("Invalid chunk")?;
+
+    async fn part(&self, p: &PartialFile, i: u32) -> Result<(u32, String)> {
+        let (_, hash) = self
+            .request(p, i, p.plan.map(|plan| plan.total), None)
+            .await?;
+        let (tx, rx) = oneshot::channel();
+        self.send(Event::Saved(i, hash.clone(), tx));
+        rx.await.context("Could not save chunk")?;
+        Ok((i, hash))
+    }
+
+    async fn request(
+        &self,
+        p: &PartialFile,
+        i: u32,
+        total: Option<u64>,
+        mut first: Option<(SemaphorePermit<'_>, Option<Response>)>,
+    ) -> Result<(u64, String)> {
         for attempt in 0..ATTEMPTS {
-            let slot = self
-                .interruptible(async { Ok(self.slots.acquire().await?) })
-                .await?;
+            let (slot, response) = match first.take() {
+                Some(first) => first,
+                None => (self.acquire().await?, None),
+            };
             self.send(Event::Progress(i, 0));
             let mut written = 0;
-            let result = self
-                .receive(
-                    p,
-                    i,
-                    Some(range.clone()),
-                    Some(plan.total),
-                    None,
-                    &mut written,
-                )
-                .await;
+            let result = self.receive(p, i, total, response, &mut written).await;
             drop(slot);
             match result {
-                Ok(hash) => {
-                    let (tx, rx) = oneshot::channel();
-                    self.send(Event::Saved(i, hash, tx));
-                    rx.await.context("Could not save chunk")?;
-                    return Ok(());
+                Ok(hash) => return Ok((written, hash)),
+                Err(e) => {
+                    // Only range requests can safely repeat after writing bytes.
+                    if attempt + 1 == ATTEMPTS
+                        || !http::transient(&e)
+                        || (p.plan.is_none() && written != 0)
+                    {
+                        self.send(Event::Progress(i, written));
+                        return Err(e);
+                    }
+                    self.delay(i, attempt).await?;
                 }
-                Err(e) if http::transient(&e) && attempt + 1 < ATTEMPTS => {
-                    self.delay(i, attempt).await?
-                }
-                Err(e) => return Err(e),
             }
         }
         unreachable!()
@@ -260,11 +266,14 @@ impl Transfer {
         &self,
         p: &PartialFile,
         i: u32,
-        range: Option<Range<u64>>,
         total: Option<u64>,
         first: Option<Response>,
         written: &mut u64,
     ) -> Result<String> {
+        let range = p
+            .plan
+            .map(|plan| plan.range(i).context("Invalid chunk"))
+            .transpose()?;
         let expected = range.as_ref().map(|r| r.end - r.start).or(total);
         let response = match first {
             Some(r) => r,
@@ -302,7 +311,6 @@ impl Transfer {
                 Ok(None) => break,
                 Err(e) => {
                     file.flush().await?;
-                    self.send(Event::Progress(i, *written));
                     return Err(e);
                 }
             };
@@ -311,7 +319,6 @@ impl Transfer {
                 .context("File too large")?;
             if expected.is_some_and(|n| next > n) {
                 file.flush().await?;
-                self.send(Event::Progress(i, *written));
                 anyhow::bail!("Oversized response")
             }
             file.write_all(&chunk).await?;
@@ -326,8 +333,11 @@ impl Transfer {
         }
         file.flush().await?;
         if expected.is_some_and(|n| *written != n) {
-            self.send(Event::Progress(i, *written));
-            anyhow::bail!("Incomplete response")
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "Incomplete response",
+            )
+            .into());
         }
         file.get_ref().sync_data().await?;
         files::check(p, total.or(Some(*written)))?;

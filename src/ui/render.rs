@@ -92,6 +92,10 @@ fn date(ts: u64, full: bool) -> String {
         })
         .unwrap_or_default()
 }
+fn verifying(d: &Download) -> bool {
+    d.status == Status::Downloading && d.parts > 0 && d.saved == d.parts
+}
+
 fn label(d: &Download) -> &'static str {
     if d.missing {
         return "File not found";
@@ -101,6 +105,7 @@ fn label(d: &Download) -> &'static str {
     }
     match d.status {
         Status::Queued => "Queued",
+        Status::Downloading if verifying(d) => "Verifying",
         Status::Downloading => "Downloading",
         Status::Waiting => "Waiting to retry",
         Status::Pausing => "Pausing…",
@@ -134,6 +139,9 @@ fn wrappable(value: &str) -> String {
 }
 fn meta(d: &Download) -> String {
     let size = d.total.map(bytes).unwrap_or_else(|| "Unknown size".into());
+    if verifying(d) {
+        return format!("{size}  ·  Checking saved chunks");
+    }
     let mut fields = Vec::new();
     if d.status.queued() && d.status != Status::Queued {
         if d.status == Status::Downloading && d.speed > 0 {
@@ -308,6 +316,7 @@ impl Brook {
         let name = d.name.clone();
         let percent = percent(d);
         let status = if d.status == Status::Downloading
+            && !verifying(d)
             && let Some(p) = percent
         {
             format!("{:.0}%", p * 100.)

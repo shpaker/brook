@@ -133,8 +133,10 @@ pub(super) fn import(c: &Connection) -> Result<()> {
         } else if d.status != Status::Canceled {
             let path = d.folder.join(format!("{}.data.brook", d.name));
             let count: i64 = c.query_row(
-                "SELECT count(*) FROM files WHERE target_dir=? AND filename=?
-                 AND status_id NOT IN ('cancelled', 'done')",
+                "SELECT count(*) FROM files WHERE target_dir=?1 AND (
+                    (filename=?2 AND status_id NOT IN ('cancelled', 'done'))
+                    OR filename=?2 || '.data.brook'
+                 )",
                 rusqlite::params![d.folder.to_str(), d.name],
                 |r| r.get(0),
             )?;
@@ -176,6 +178,7 @@ pub(super) fn import(c: &Connection) -> Result<()> {
                         etag: Some(tag),
                         plan: Some(plan),
                         complete: saved.len() == map.len(),
+                        single_on_restart: false,
                         saved,
                     };
                     files::check(&part, d.total)?;

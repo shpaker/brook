@@ -250,3 +250,82 @@ async fn crash_after_last_chunk_finishes_offline() {
     assert!(server.received_requests().await.unwrap().is_empty());
     assert_eq!(fs::read(dir.path().join("a")).unwrap(), b"ABCDEF");
 }
+
+#[tokio::test]
+async fn legacy_temp_name_cannot_claim_a_completed_download() {
+    let dir = tempdir().unwrap();
+    let db = legacy(dir.path(), 2);
+    let id = Uuid::new_v4();
+    let file = dir.path().join("a.data.brook");
+    fs::write(&file, b"finished").unwrap();
+    db.execute(
+        "INSERT INTO files VALUES
+         (?1,'https://example.org/a',?2,'a','paused',1,1,8,4,'\"v1\"',null,null,1),
+         (?3,'https://example.org/b',?2,'a.data.brook','done',2,2,8,4,null,null,null,1)",
+        params![
+            id.to_string(),
+            dir.path().to_str().unwrap(),
+            Uuid::new_v4().to_string()
+        ],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO pieces VALUES ('one',?1,0,'done',1,1),('two',?1,1,'pending',1,null)",
+        [id.to_string()],
+    )
+    .unwrap();
+    drop(db);
+    let mut m = DownloadManager::open_in(dir.path()).unwrap();
+    m.send(brook::Command::Cancel(id)).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while m.updates.borrow().get(id).unwrap().status != Status::Canceled {
+            m.updates.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(fs::read(file).unwrap(), b"finished");
+}
+
+#[test]
+fn out_of_bounds_chunk_is_isolated_without_rewriting_the_profile() {
+    let dir = tempdir().unwrap();
+    let db = legacy(dir.path(), 2);
+    let id = Uuid::new_v4();
+    db.execute(
+        "INSERT INTO files VALUES
+         (?1,'https://example.org/a',?2,'a','paused',1,1,8,4,'\"v1\"',null,null,1),
+         (?3,'https://example.org/b',?2,'b','done',2,2,8,4,null,null,null,1)",
+        params![
+            id.to_string(),
+            dir.path().to_str().unwrap(),
+            Uuid::new_v4().to_string()
+        ],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO pieces VALUES ('one',?1,0,'done',1,1),('two',?1,1,'pending',1,null)",
+        [id.to_string()],
+    )
+    .unwrap();
+    let path = dir.path().join("a.data.brook");
+    fs::write(&path, b"ABCD0000").unwrap();
+    drop(db);
+    drop(DownloadManager::open_in(dir.path()).unwrap());
+    let db = Connection::open(dir.path().join("brook.db")).unwrap();
+    db.execute("UPDATE downloads SET data=json_set(data,'$.partial.saved',json('{\"2\":\"\"}')) WHERE id=?",
+        [id.to_string()]).unwrap();
+    let m = DownloadManager::open_in(dir.path()).unwrap();
+    let state = m.updates.borrow();
+    assert_eq!(state.downloads.len(), 2);
+    assert!(state.get(id).unwrap().needs_restart);
+    assert_eq!(fs::read(path).unwrap(), b"ABCD0000");
+    let raw: String = db
+        .query_row(
+            "SELECT json_extract(data,'$.partial.saved') FROM downloads WHERE id=?",
+            [id.to_string()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(raw, r#"{"2":""}"#);
+}

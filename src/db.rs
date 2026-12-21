@@ -1,4 +1,5 @@
 mod legacy;
+use std::collections::HashMap;
 use std::fs::{
     self,
     File,
@@ -128,40 +129,24 @@ impl Db {
                         && d.name == files::safe_name(&d.name),
                     "Invalid download record"
                 );
-                if let Some(p) = &job.partial {
-                    ensure!(
-                        p.path.parent() == Some(d.folder.as_path())
-                            && p.path != d.path()
-                            && p.path
-                                .file_name()
-                                .and_then(|s| s.to_str())
-                                .is_some_and(|s| {
-                                    s.ends_with(".data.brook")
-                                        || s.strip_prefix(&format!(".{}-", d.id))
-                                            .and_then(|tail| tail.strip_suffix(".brook"))
-                                            .is_some_and(|nonce| Uuid::parse_str(nonce).is_ok())
-                                }),
-                        "Invalid temporary path"
-                    );
-                    if let Some(plan) = p.plan {
-                        crate::chunks::Plan::from_saved(plan.total, plan.size)?;
-                        ensure!(
-                            d.total == Some(plan.total)
-                                && p.saved.keys().all(|i| *i < plan.count()),
-                            "Invalid chunk map"
-                        );
-                    } else if !p.complete {
-                        d.needs_restart = true
-                    }
-                }
                 if d.status.busy() {
                     d.set_status(crate::Status::Interrupted);
                     d.error = Some("Download interrupted".into());
+                }
+                if let Some(p) = &job.partial {
+                    if !files::owned_path(d, &p.path) || !p.valid_map(d.total) {
+                        job.detach_partial(
+                            "Invalid temporary file or chunk map. Original file kept.",
+                        );
+                    } else if p.plan.is_none() && !p.complete {
+                        d.needs_restart = true;
+                    }
                 }
                 job.checkpoint();
                 jobs.push(job);
             }
         }
+        check_ownership(&mut jobs);
         Ok((Self { conn, _lock: lock }, settings, jobs))
     }
     pub fn save(&self, j: &Job) -> Result<()> {
@@ -176,6 +161,36 @@ impl Db {
         Ok(())
     }
 }
+// Imported names can collide, including through an alias on a case-insensitive volume.
+fn check_ownership(jobs: &mut [Job]) {
+    let mut owners = HashMap::new();
+    for p in jobs.iter().filter_map(|j| j.partial.as_ref()) {
+        *owners.entry(p.identity).or_insert(0) += 1;
+    }
+    if owners.is_empty() {
+        return;
+    }
+    for job in jobs
+        .iter()
+        .filter(|j| j.view.status == crate::Status::Completed)
+    {
+        if let Ok(id) = file_id::get_file_id(job.view.path())
+            && let Some(n) = owners.get_mut(&id)
+        {
+            *n += 1;
+        }
+    }
+    for job in jobs {
+        if job
+            .partial
+            .as_ref()
+            .is_some_and(|p| owners[&p.identity] > 1)
+        {
+            job.detach_partial("Another download uses this file. Original file kept.");
+        }
+    }
+}
+
 fn save(c: &Connection, j: &Job) -> Result<()> {
     c.execute(
         "INSERT INTO downloads VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET data=excluded.data",

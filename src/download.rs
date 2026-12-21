@@ -130,8 +130,31 @@ pub(crate) struct PartialFile {
     // A part is recorded only after the data is synced. Legacy entries have no digest.
     pub saved: BTreeMap<u32, String>,
     pub complete: bool,
+    #[serde(default)]
+    pub single_on_restart: bool,
 }
 impl PartialFile {
+    pub fn valid_map(&self, total: Option<u64>) -> bool {
+        match self.plan {
+            Some(plan) => {
+                total == Some(plan.total)
+                    && Plan::from_saved(plan.total, plan.size).is_ok()
+                    && self.saved.keys().all(|i| *i < plan.count())
+            }
+            None => self.saved.is_empty() && (!self.complete || total.is_some()),
+        }
+    }
+
+    pub fn is_complete(&self) -> bool {
+        match self.plan {
+            Some(plan) => {
+                self.saved.len() == plan.count() as usize
+                    && self.saved.keys().copied().eq(0..plan.count())
+            }
+            None => self.complete,
+        }
+    }
+
     pub fn saved_bytes(&self) -> u64 {
         self.plan.map_or(0, |p| {
             self.saved
@@ -149,6 +172,15 @@ pub(crate) struct Job {
     pub partial: Option<PartialFile>,
 }
 impl Job {
+    pub fn detach_partial(&mut self, reason: &str) {
+        self.partial = None;
+        self.view.needs_restart = true;
+        self.view.saved = 0;
+        self.view.bytes = 0;
+        self.view.parts = 0;
+        self.view.error = Some(reason.into());
+    }
+
     pub fn checkpoint(&mut self) {
         if let Some(p) = &self.partial
             && let Some(plan) = p.plan

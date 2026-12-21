@@ -50,11 +50,14 @@ pub(crate) fn strong(tag: &str) -> bool {
             .all(|b| b == 33 || b >= 35 && b != 127)
 }
 fn header(r: &Response, key: HeaderName) -> Option<&str> {
-    r.headers().get(key)?.to_str().ok()
+    let mut values = r.headers().get_all(key).iter();
+    let value = values.next()?.to_str().ok()?;
+    values.next().is_none().then_some(value)
 }
 fn encoding(r: &Response) -> Result<()> {
     ensure!(
-        header(r, CONTENT_ENCODING).is_none_or(|v| v.eq_ignore_ascii_case("identity")),
+        !r.headers().contains_key(CONTENT_ENCODING)
+            || header(r, CONTENT_ENCODING).is_some_and(|v| v.eq_ignore_ascii_case("identity")),
         "Unsupported content encoding"
     );
     Ok(())
@@ -62,10 +65,15 @@ fn encoding(r: &Response) -> Result<()> {
 fn content_range(raw: &str, want: &Range<u64>) -> Result<u64> {
     let (unit, bounds) = raw.split_once(' ').context("Missing range unit")?;
     let (range, size) = bounds.split_once('/').context("Missing file size")?;
+    ensure!(
+        size.bytes().all(|b| b.is_ascii_digit()),
+        "Invalid file size"
+    );
     let size = size.parse::<u64>()?;
     let (first, last) = range.split_once('-').context("Missing range bounds")?;
     ensure!(
         unit.eq_ignore_ascii_case("bytes")
+            && range.bytes().all(|b| b.is_ascii_digit() || b == b'-')
             && first.parse::<u64>()? == want.start
             && last.parse::<u64>()?.checked_add(1) == Some(want.end)
             && want.end <= size,
@@ -93,9 +101,18 @@ pub(crate) struct Probe {
 
 fn status(r: &Response) -> Result<()> {
     r.error_for_status_ref().map_err(|e| e.without_url())?;
+    ensure!(
+        r.status() != StatusCode::OK || !r.headers().contains_key(CONTENT_RANGE),
+        "Unexpected Content-Range in full response"
+    );
     encoding(r)
 }
 pub(crate) fn transient(e: &anyhow::Error) -> bool {
+    if e.downcast_ref::<std::io::Error>()
+        .is_some_and(|e| e.kind() == std::io::ErrorKind::UnexpectedEof)
+    {
+        return true;
+    }
     e.downcast_ref::<reqwest::Error>().is_some_and(|e| {
         e.status()
             .is_some_and(|s| s.is_server_error() || matches!(s.as_u16(), 408 | 429))
@@ -181,6 +198,9 @@ pub(crate) async fn fetch(
     if matches!(response.status().as_u16(), 412 | 416) {
         return Err(Changed.into());
     }
+    if range.is_some() && response.status() == StatusCode::OK {
+        return Err(Changed.into());
+    }
     status(&response)?;
     if let Some(range) = range {
         let actual = header(&response, CONTENT_RANGE).and_then(|s| content_range(s, &range).ok());
@@ -188,7 +208,7 @@ pub(crate) async fn fetch(
             || actual.is_none()
             || actual != total
             || response.url().as_str() != source
-            || header(&response, ETAG).is_some_and(|s| Some(s) != etag)
+            || header(&response, ETAG) != etag
             || response
                 .content_length()
                 .is_some_and(|n| n != range.end - range.start)
@@ -237,6 +257,8 @@ mod tests {
             "bytes 1-10/11",
             "bytes 0-11/12",
             "bytes 0-10/10",
+            "bytes +0-10/11",
+            "bytes 0-10/+11",
         ] {
             assert!(content_range(bad, &(0..11)).is_err())
         }

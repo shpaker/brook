@@ -391,11 +391,10 @@ impl Core {
                 self.cancel(idx)?
             }
         } else if matches!(cmd, Remove(_)) && !d.status.queued() {
-            if let Some(p) = &self.jobs[idx].partial {
-                files::discard(p)?
-            }
             self.db.remove(id)?;
-            self.jobs.remove(idx);
+            if let Some(p) = self.jobs.remove(idx).partial {
+                self.cleanup(&p);
+            }
         }
         Ok(())
     }
@@ -419,17 +418,29 @@ impl Core {
         }
         false
     }
-    fn cancel(&mut self, idx: usize) -> Result<()> {
-        let j = &mut self.jobs[idx];
-        if let Some(p) = &j.partial {
-            files::discard(p)?
+    fn cleanup(&mut self, p: &crate::download::PartialFile) {
+        if let Err(e) = files::discard(p) {
+            self.notice(&format!("Temporary file left in place: {e}"));
         }
-        j.partial = None;
-        j.view.set_status(Status::Canceled);
-        j.view.saved = 0;
-        j.view.bytes = 0;
-        j.view.needs_restart = false;
-        self.db.save(j)
+    }
+
+    fn cancel(&mut self, idx: usize) -> Result<()> {
+        let mut view = self.jobs[idx].view.clone();
+        view.set_status(Status::Canceled);
+        view.saved = 0;
+        view.bytes = 0;
+        view.needs_restart = false;
+        view.unsaved = false;
+        let canceled = Job {
+            view,
+            partial: None,
+        };
+        self.db.save(&canceled)?;
+        let old = std::mem::replace(&mut self.jobs[idx], canceled);
+        if let Some(p) = old.partial {
+            self.cleanup(&p);
+        }
+        Ok(())
     }
     fn start(&mut self, id: Uuid, restart: bool) -> Result<()> {
         let i = self.index(id)?;
@@ -507,7 +518,7 @@ impl Core {
             if r.restart
                 && let Some(p) = old
             {
-                let _ = files::discard(&p);
+                self.cleanup(&p);
             }
             let _ = ack.send(());
             return Ok(());
@@ -594,7 +605,7 @@ impl Core {
                             job.view.set_status(Status::Failed);
                             return Err(e);
                         }
-                        let _ = files::discard(&p);
+                        self.cleanup(&p);
                         return Ok(());
                     }
                     Err(e) => {
@@ -606,6 +617,11 @@ impl Core {
             Err(e) => {
                 let paused = d.status == Status::Pausing;
                 let changed = e.is::<http::Changed>() || e.is::<files::InvalidPartial>();
+                if e.is::<http::Changed>()
+                    && let Some(part) = &mut job.partial
+                {
+                    part.single_on_restart = true;
+                }
                 let stream = job
                     .partial
                     .as_ref()

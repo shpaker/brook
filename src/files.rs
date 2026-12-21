@@ -173,6 +173,20 @@ pub(crate) fn create(
     Ok((path.clone(), file_id::get_file_id(&path)?))
 }
 
+pub(crate) fn owned_path(d: &crate::Download, path: &Path) -> bool {
+    if path.parent() != Some(d.folder.as_path()) || path == d.path() {
+        return false;
+    }
+    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    name.ends_with(".data.brook")
+        || name
+            .strip_prefix(&format!(".{}-", d.id))
+            .and_then(|tail| tail.strip_suffix(".brook"))
+            .is_some_and(|nonce| Uuid::parse_str(nonce).is_ok())
+}
+
 pub(crate) fn check(part: &PartialFile, len: Option<u64>) -> Result<()> {
     let m = fs::symlink_metadata(&part.path)?;
     ensure!(
@@ -187,7 +201,7 @@ pub(crate) fn check(part: &PartialFile, len: Option<u64>) -> Result<()> {
 }
 
 pub(crate) fn verify(
-    part: &PartialFile,
+    part: &mut PartialFile,
     len: Option<u64>,
     stop: &tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
@@ -195,11 +209,8 @@ pub(crate) fn verify(
     if let Some(plan) = part.plan {
         let mut file = File::open(&part.path)?;
         let mut buf = vec![0; 128 * 1024];
-        for (&idx, digest) in &part.saved {
+        for (&idx, digest) in &mut part.saved {
             let range = plan.range(idx).context("Invalid chunk number")?;
-            if digest.is_empty() {
-                continue;
-            }
             let mut left = range.end - range.start;
             file.seek(SeekFrom::Start(range.start))?;
             let mut h = blake3::Hasher::new();
@@ -210,19 +221,32 @@ pub(crate) fn verify(
                 h.update(&buf[..n]);
                 left -= n as u64;
             }
-            ensure!(
-                h.finalize().to_hex().as_str() == digest,
-                "Saved chunk changed"
-            );
+            let actual = h.finalize().to_hex();
+            if digest.is_empty() && part.path.to_string_lossy().ends_with(".data.brook") {
+                // Older profiles only tracked which chunks had been synced.
+                *digest = actual.to_string();
+            }
+            ensure!(actual.as_str() == digest, "Saved chunk changed");
         }
     }
     Ok(())
 }
 
 pub(crate) fn writer(p: &PartialFile) -> Result<File> {
-    check(p, None)?;
+    let len = p.plan.map(|plan| plan.total);
+    check(p, len)?;
     let f = OpenOptions::new().write(true).open(&p.path)?;
-    check(p, None)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = f.metadata()?;
+        ensure!(
+            file_id::FileId::new_inode(meta.dev(), meta.ino()) == p.identity,
+            "Temporary file was replaced"
+        );
+    }
+    #[cfg(not(unix))]
+    check(p, len)?;
     Ok(f)
 }
 pub(crate) fn discard(p: &PartialFile) -> Result<()> {
@@ -237,14 +261,8 @@ pub(crate) fn discard(p: &PartialFile) -> Result<()> {
 // Keep the temporary link until SQLite has committed the completed state.
 pub(crate) fn publish(job: &mut Job) -> Result<()> {
     let p = job.partial.as_ref().context("Missing temporary file")?;
-    ensure!(p.complete, "Incomplete download");
+    ensure!(p.is_complete(), "Incomplete download");
     check(p, job.view.total)?;
-    if let Some(plan) = p.plan {
-        ensure!(
-            plan.count() as usize == p.saved.len() && p.saved.keys().copied().eq(0..plan.count()),
-            "Incomplete chunk map"
-        );
-    }
     let base = job.view.name.clone();
     loop {
         let target = job.view.path();
