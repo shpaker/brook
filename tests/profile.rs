@@ -13,13 +13,19 @@ use tempfile::tempdir;
 
 fn legacy(path: &std::path::Path, revision: u8) -> Connection {
     let db = Connection::open(path.join("brook.db")).unwrap();
-    let schema = include_str!("fixtures/v1.sql");
-    let schema = if revision == 0 {
-        schema.split("CREATE TRIGGER").next().unwrap().replace("    last_activity_at INTEGER NOT NULL,","").replace("CREATE INDEX IF NOT EXISTS idx_files_last_activity\n    ON files (last_activity_at DESC);","")
-    } else {
-        schema.into()
-    };
-    db.execute_batch(&schema).unwrap();
+    db.execute_batch(include_str!("fixtures/v1.sql")).unwrap();
+    if revision == 0 {
+        db.execute_batch(
+            "DROP TRIGGER trg_bump_activity_status_changes;
+             DROP TRIGGER trg_bump_activity_piece_insert;
+             DROP TRIGGER trg_bump_activity_piece_finish;
+             DROP TRIGGER trg_bump_activity_attempt_insert;
+             DROP TRIGGER trg_bump_activity_attempt_finish;
+             DROP INDEX idx_files_last_activity;
+             ALTER TABLE files DROP COLUMN last_activity_at;",
+        )
+        .unwrap();
+    }
     db.execute_batch("PRAGMA user_version=1;PRAGMA journal_mode=WAL;
     INSERT INTO statuses VALUES ('pending'),('running'),('paused'),('retrying'),('done'),('failed'),('cancelled');
     INSERT INTO reason_codes VALUES ('network'),('timeout'),('http_4xx'),('http_5xx'),('source_mutated'),('disk_full'),('invalid_response'),('cancelled_by_user'),('unknown');").unwrap();
