@@ -1,89 +1,42 @@
-set shell := ["bash", "-cu"]
-
-# Показать список рецептов
 default:
     @just --list
 
-# === build ===
+run:
+    rustup run 1.100.0 cargo run --locked
 
-# Собрать весь workspace
 build:
-    cargo build
+    rustup run 1.100.0 cargo build --locked --release
 
-# Собрать весь workspace (в т.ч. единый бинарь brook)
-build-bin:
-    cargo build -p brook
+[macos]
+app: build
+    #!/usr/bin/env bash
+    set -euo pipefail
+    app="target/release/Brook.app"
+    mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+    install -m 755 target/release/brook "$app/Contents/MacOS/brook"
+    cp assets/{LICENSE,GPUI-LICENSE} "$app/Contents/Resources/"
+    version=$(rustup run 1.100.0 cargo pkgid --locked | sed 's/.*[@#]//')
+    plist="$app/Contents/Info.plist"
+    plutil -create xml1 "$plist"
+    plutil -insert CFBundleExecutable -string brook "$plist"
+    plutil -insert CFBundleIdentifier -string org.shpaker.brook "$plist"
+    plutil -insert CFBundleName -string Brook "$plist"
+    plutil -insert CFBundlePackageType -string APPL "$plist"
+    plutil -insert CFBundleShortVersionString -string "$version" "$plist"
+    plutil -insert CFBundleVersion -string "$version" "$plist"
+    plutil -insert LSMinimumSystemVersion -string 15.0 "$plist"
+    plutil -insert NSHighResolutionCapable -bool YES "$plist"
+    codesign --force --sign - "$app"
+    codesign --verify --strict "$app"
 
-# Алиас: запустить демон через `brook server` (CWD = рабочая директория;
-# появятся brook.db и .brook.lock)
-run-d *ARGS:
-    cargo run -p brook -- server {{ARGS}}
-
-# Алиас: запустить TUI-клиент (`brook`)
-run-tui *ARGS:
-    cargo run -p brook -- {{ARGS}}
-
-# Запустить `brook` с произвольными аргументами диспетчера
-run *ARGS:
-    cargo run -p brook -- {{ARGS}}
-
-# Запустить `brook server ...` напрямую
-run-server *ARGS:
-    cargo run -p brook -- server {{ARGS}}
-
-# Остановить локальный `brook server` в CWD (SIGTERM по .brook.lock)
-stop-server:
-    @PID="$(lsof -t .brook.lock 2>/dev/null || true)"; \
-    if [ -n "$PID" ]; then kill -TERM $PID && echo "sent SIGTERM to $PID"; \
-    else echo "no brook server holds .brook.lock in $(pwd)"; fi
-
-# === test ===
-
-# Прогнать все тесты workspace
 test:
-    cargo test
+    rustup run 1.100.0 cargo test --locked
+    rustup run 1.100.0 cargo test --locked --no-default-features
 
-# Тесты конкретного крейта: `just test-p brook-core`
-test-p CRATE:
-    cargo test -p {{CRATE}}
-
-# === lint / format ===
-
-# Применить nightly cargo fmt ко всему workspace
 fmt:
-    # rustfmt.toml содержит unstable опции (imports_granularity, imports_layout,
-    # group_imports) — их понимает только nightly-rustfmt. rustup-proxy по
-    # умолчанию резолвится в stable, поэтому прокидываем nightly-bin в PATH.
-    NIGHTLY_BIN="$(dirname "$(rustup which --toolchain nightly rustfmt)")"; \
-    PATH="$NIGHTLY_BIN:$PATH" cargo fmt --all
+    rustup run nightly cargo fmt
 
-# Проверить форматирование без правок (для CI/pre-commit)
-fmt-check:
-    NIGHTLY_BIN="$(dirname "$(rustup which --toolchain nightly rustfmt)")"; \
-    PATH="$NIGHTLY_BIN:$PATH" cargo fmt --all -- --check
-
-# Clippy со всеми предупреждениями как ошибки
-clippy:
-    cargo clippy --all-targets -- -D warnings
-
-# Полная проверка перед пушем: форматирование + clippy + тесты
-check: fmt-check clippy test
-
-# Починить то, что чинится автоматически: clippy --fix + fmt
-fix:
-    cargo clippy --all-targets --fix --allow-dirty --allow-staged -- -D warnings
-    just fmt
-
-# Проверить proto protolint'ом (требует установленного protolint)
-lint-proto:
-    protolint lint proto
-
-# === housekeeping ===
-
-# Удалить target/
-clean:
-    cargo clean
-
-# Обновить зависимости в пределах семантического range
-update:
-    cargo update
+check:
+    rustup run nightly cargo fmt --check
+    rustup run 1.100.0 cargo clippy --locked --all-targets -- -D warnings
+    just test

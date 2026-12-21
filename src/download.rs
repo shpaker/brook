@@ -1,0 +1,161 @@
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::time::{
+    SystemTime,
+    UNIX_EPOCH,
+};
+
+use serde::{
+    Deserialize,
+    Serialize,
+};
+use uuid::Uuid;
+
+use crate::chunks::Plan;
+
+pub(crate) fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum Status {
+    Queued,
+    Downloading,
+    Waiting,
+    Pausing,
+    Paused,
+    Interrupted,
+    Completed,
+    Failed,
+    Canceled,
+}
+impl Status {
+    pub fn busy(self) -> bool {
+        matches!(
+            self,
+            Self::Downloading | Self::Queued | Self::Waiting | Self::Pausing
+        )
+    }
+    pub fn queued(self) -> bool {
+        self.busy() || matches!(self, Self::Paused | Self::Interrupted)
+    }
+    pub fn resumable(self) -> bool {
+        matches!(self, Self::Paused | Self::Interrupted | Self::Failed)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Download {
+    pub id: Uuid,
+    pub url: String,
+    pub domain: String,
+    pub folder: PathBuf,
+    pub name: String,
+    pub status: Status,
+    pub created: u64,
+    pub finished: Option<u64>,
+    pub total: Option<u64>,
+    pub bytes: u64,
+    pub parts: u32,
+    pub saved: u32,
+    pub attempts: Option<u32>,
+    pub elapsed_ms: u64,
+    pub error: Option<String>,
+    pub needs_restart: bool,
+    #[serde(skip)]
+    pub active: usize,
+    #[serde(skip)]
+    pub speed: u64,
+    #[serde(skip)]
+    pub missing: bool,
+    #[serde(skip)]
+    pub inaccessible: bool,
+    #[serde(skip)]
+    pub unsaved: bool,
+}
+impl Download {
+    pub fn path(&self) -> PathBuf {
+        self.folder.join(&self.name)
+    }
+    pub fn parallel(&self) -> bool {
+        self.parts > 1
+    }
+    pub fn would_lose_progress(&self) -> bool {
+        self.bytes > 0 && self.status != Status::Completed
+    }
+    pub(crate) fn new(url: url::Url, folder: PathBuf) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            domain: url.host_str().unwrap_or_default().into(),
+            name: crate::files::filename(&url, None),
+            url: url.into(),
+            folder,
+            status: Status::Queued,
+            created: now(),
+            finished: None,
+            total: None,
+            bytes: 0,
+            parts: 0,
+            saved: 0,
+            attempts: Some(1),
+            elapsed_ms: 0,
+            error: None,
+            needs_restart: false,
+            active: 0,
+            speed: 0,
+            missing: false,
+            inaccessible: false,
+            unsaved: false,
+        }
+    }
+    pub(crate) fn set_status(&mut self, status: Status) {
+        self.status = status;
+        self.finished = (!status.queued()).then(now);
+        self.error = None;
+        self.active = 0;
+        self.speed = 0;
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct PartialFile {
+    pub path: PathBuf,
+    pub identity: file_id::FileId,
+    pub source: String,
+    pub etag: Option<String>,
+    pub plan: Option<Plan>,
+    // A part is recorded only after the data is synced. Legacy entries have no digest.
+    pub saved: BTreeMap<u32, String>,
+    pub complete: bool,
+}
+impl PartialFile {
+    pub fn saved_bytes(&self) -> u64 {
+        self.plan.map_or(0, |p| {
+            self.saved
+                .keys()
+                .filter_map(|&i| p.range(i))
+                .map(|r| r.end - r.start)
+                .sum()
+        })
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct Job {
+    pub view: Download,
+    pub partial: Option<PartialFile>,
+}
+impl Job {
+    pub fn checkpoint(&mut self) {
+        if let Some(p) = &self.partial
+            && let Some(plan) = p.plan
+        {
+            self.view.parts = plan.count();
+            self.view.saved = p.saved.len() as u32;
+            self.view.bytes = p.saved_bytes();
+        }
+    }
+}
