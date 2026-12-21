@@ -19,5 +19,5 @@ Brook is a desktop download manager. Keep one Cargo package and one local proces
 
 - Write branch names, commits and pull requests in English. Use Conventional Commits for commit subjects and PR titles, with an imperative lowercase subject and no trailing period.
 - Omit all references to generation tools, assistants, models and their providers from branch names, commits and pull or merge requests. This includes titles, descriptions, comments, signatures and co-author trailers.
-- Include Summary, Release notes, Changelog and Test plan sections in the PR body. Distinguish checks that passed from checks still pending.
+- Follow [CONTRIBUTING.md](CONTRIBUTING.md). Every pull or merge request must use the level-two headings Summary, What, Why, Changelog, How to review and How to test in that order. Under each heading write one short paragraph in English. Use prose without lists or checkboxes.
 - Use a topic branch and squash merges. Do not push directly to main or force-push shared branches.
