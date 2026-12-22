@@ -1,5 +1,8 @@
 use std::ops::Range;
-use std::time::Duration;
+use std::time::{
+    Duration,
+    SystemTime,
+};
 
 use anyhow::{
     Context,
@@ -35,6 +38,8 @@ pub fn parse_url(input: &str) -> Result<Url> {
 
 pub(crate) fn client() -> Result<Client> {
     Ok(Client::builder()
+        // Each redirect target must pass the manager's origin limit.
+        .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(12))
         .read_timeout(Duration::from_secs(30))
         .user_agent(concat!("Brook/", env!("CARGO_PKG_VERSION")))
@@ -118,7 +123,7 @@ pub(crate) fn transient(e: &anyhow::Error) -> bool {
     }
     e.downcast_ref::<reqwest::Error>().is_some_and(|e| {
         e.status()
-            .is_some_and(|s| s.is_server_error() || matches!(s.as_u16(), 408 | 429))
+            .is_some_and(|s| s.is_server_error() || s == StatusCode::REQUEST_TIMEOUT)
             || e.is_timeout()
             || e.is_connect()
             || e.is_body()
@@ -126,14 +131,40 @@ pub(crate) fn transient(e: &anyhow::Error) -> bool {
             || e.is_request() && e.status().is_none()
     })
 }
-pub(crate) async fn inspect(client: &Client, url: &str) -> Result<Probe> {
-    let r = client
-        .get(url)
-        .header(RANGE, "bytes=0-0")
-        .header(ACCEPT_ENCODING, "identity")
-        .send()
-        .await
-        .map_err(|e| e.without_url())?;
+fn retry_after(value: &str, now: SystemTime) -> Option<Duration> {
+    let value = value.trim();
+    if value.bytes().all(|c| c.is_ascii_digit()) {
+        let delay = Duration::from_secs(value.parse().ok()?);
+        now.checked_add(delay)?;
+        return Some(delay);
+    }
+    let date = httpdate::parse_http_date(value).ok()?;
+    Some(date.duration_since(now).unwrap_or_default())
+}
+
+pub(crate) enum Reply {
+    Redirect(Url),
+    Limited(Option<Duration>),
+    Response(Response),
+}
+
+fn reply(r: Response) -> Result<Reply> {
+    if r.status() == StatusCode::TOO_MANY_REQUESTS {
+        let delay = header(&r, RETRY_AFTER).and_then(|v| retry_after(v, SystemTime::now()));
+        return Ok(Reply::Limited(delay));
+    }
+    if matches!(r.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+        let location = header(&r, LOCATION).context("Missing redirect location")?;
+        let next = r
+            .url()
+            .join(location)
+            .context("Invalid redirect location")?;
+        return Ok(Reply::Redirect(parse_url(next.as_str())?));
+    }
+    Ok(Reply::Response(r))
+}
+
+pub(crate) fn inspect(r: Response) -> Result<Probe> {
     let name = files::filename(r.url(), header(&r, CONTENT_DISPOSITION));
     let source = r.url().to_string();
     if r.status() == StatusCode::RANGE_NOT_SATISFIABLE
@@ -184,15 +215,34 @@ pub(crate) async fn inspect(client: &Client, url: &str) -> Result<Probe> {
     }
 }
 
-pub(crate) async fn fetch(
-    client: &Client,
-    source: &str,
-    range: Option<Range<u64>>,
-    total: Option<u64>,
-    etag: Option<&str>,
-) -> Result<Response> {
-    let mut req = client.get(source).header(ACCEPT_ENCODING, "identity");
-    if let Some(r) = &range {
+#[derive(Clone, Copy)]
+pub(crate) enum Request<'a> {
+    Probe,
+    File {
+        source: &'a str,
+        range: Option<&'a Range<u64>>,
+        total: Option<u64>,
+        etag: Option<&'a str>,
+    },
+}
+
+pub(crate) async fn get(client: &Client, url: &Url, request: Request<'_>) -> Result<Reply> {
+    let mut req = client.get(url.clone()).header(ACCEPT_ENCODING, "identity");
+    let Request::File {
+        source,
+        range,
+        total,
+        etag,
+    } = request
+    else {
+        let r = req
+            .header(RANGE, "bytes=0-0")
+            .send()
+            .await
+            .map_err(|e| e.without_url())?;
+        return reply(r);
+    };
+    if let Some(r) = range {
         req = req
             .header(RANGE, format!("bytes={}-{}", r.start, r.end - 1))
             .header(IF_MATCH, etag.context("Missing strong ETag")?);
@@ -204,9 +254,13 @@ pub(crate) async fn fetch(
         | (StatusCode::OK, true) => return Err(Changed::Source.into()),
         _ => {}
     }
+    let response = match reply(response)? {
+        Reply::Response(response) => response,
+        other => return Ok(other),
+    };
     status(&response)?;
     if let Some(range) = range {
-        let actual = header(&response, CONTENT_RANGE).and_then(|s| content_range(s, &range).ok());
+        let actual = header(&response, CONTENT_RANGE).and_then(|s| content_range(s, range).ok());
         if response.status() != StatusCode::PARTIAL_CONTENT
             || actual.is_none()
             || actual != total
@@ -229,11 +283,35 @@ pub(crate) async fn fetch(
             return Err(Changed::Source.into());
         }
     }
-    Ok(response)
+    Ok(Reply::Response(response))
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn retry_after_accepts_seconds_and_http_dates() {
+        let now = httpdate::parse_http_date("Wed, 21 Oct 2015 07:27:00 GMT").unwrap();
+        for (value, seconds) in [
+            ("3600", 3600),
+            ("0", 0),
+            ("Wed, 21 Oct 2015 07:28:00 GMT", 60),
+            ("Wed, 21 Oct 2015 07:26:00 GMT", 0),
+        ] {
+            assert_eq!(retry_after(value, now), Some(Duration::from_secs(seconds)));
+        }
+        for invalid in [
+            "",
+            "-1",
+            "+1",
+            "1.5",
+            "soon",
+            "1, 2",
+            "18446744073709551616",
+        ] {
+            assert_eq!(retry_after(invalid, now), None);
+        }
+    }
+
     #[test]
     fn validates_links_before_adding() {
         for input in [

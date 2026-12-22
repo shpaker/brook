@@ -411,7 +411,9 @@ impl Brook {
                 };
                 if let Some(dec) = decision {
                     let ask = match dec {
-                        Decision::Pause => !d.parallel() && d.status != Status::Queued,
+                        Decision::Pause => {
+                            !d.parallel() && d.status != Status::Queued && d.retry_after.is_none()
+                        }
                         Decision::Restart => true,
                         _ => d.would_lose_progress() || d.status.busy(),
                     };

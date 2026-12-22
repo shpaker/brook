@@ -107,6 +107,7 @@ fn label(d: &Download) -> &'static str {
         Status::Queued => "Queued",
         Status::Downloading if verifying(d) => "Verifying",
         Status::Downloading => "Downloading",
+        Status::Waiting if d.retry_after.is_some() => "Rate limited",
         Status::Waiting => "Waiting to retry",
         Status::Pausing => "Pausing…",
         Status::Paused => "Paused",
@@ -144,7 +145,14 @@ fn meta(d: &Download) -> String {
     }
     let mut fields = Vec::new();
     if d.status.queued() && d.status != Status::Queued {
-        if d.status == Status::Downloading && d.speed > 0 {
+        if let Some(seconds) = d.retry_after {
+            fields.push(format!(
+                "Retry in {}:{:02}:{:02}",
+                seconds / 3600,
+                seconds / 60 % 60,
+                seconds % 60
+            ));
+        } else if d.status == Status::Downloading && d.speed > 0 {
             if let Some(total) = d.total {
                 fields.push(format!(
                     "{} left",
@@ -690,7 +698,7 @@ impl Brook {
                             "Resume",
                             if d.parallel() && !d.needs_restart {
                                 "Available".into()
-                            } else if d.status == Status::Queued {
+                            } else if d.status == Status::Queued || d.retry_after.is_some() {
                                 "Checking…".into()
                             } else {
                                 "Restart required".into()

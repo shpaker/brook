@@ -17,6 +17,7 @@ desktop = ["dep:gpui", "dep:gpui_platform", "dep:chrono", "dep:unicode-segmentat
 anyhow = "1"
 directories = "6"
 futures-util = "0.3"
+httpdate = "1"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream"] }
 rusqlite = { version = "0.39", features = ["bundled", "backup"] }
 serde = { version = "1", features = ["derive"] }

@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 use std::io::SeekFrom;
-use std::sync::Arc;
 use std::time::{
     Duration,
     Instant,
@@ -22,8 +21,6 @@ use tokio::io::{
     BufWriter,
 };
 use tokio::sync::{
-    Semaphore,
-    SemaphorePermit,
     mpsc,
     oneshot,
     watch,
@@ -44,8 +41,14 @@ use crate::http::{
     self,
     Changed,
 };
+use crate::manager::requests::{
+    Permit,
+    Release,
+};
 
 pub(crate) enum Event {
+    Acquire(String, oneshot::Sender<Permit>),
+    Release(Release),
     Ready(Box<PartialFile>, String, Option<u64>, oneshot::Sender<()>),
     Progress(u32, u64),
     Waiting(u32),
@@ -56,7 +59,6 @@ pub(crate) enum Event {
 #[derive(Clone)]
 pub(crate) struct Transfer {
     pub client: Client,
-    pub slots: Arc<Semaphore>,
     pub tx: mpsc::UnboundedSender<(Uuid, Event)>,
     pub id: Uuid,
     pub stop: watch::Sender<bool>,
@@ -96,18 +98,48 @@ impl Transfer {
         .await?
     }
 
-    async fn acquire(&self) -> Result<SemaphorePermit<'_>> {
-        self.interruptible(async { Ok(self.slots.acquire().await?) })
-            .await
+    async fn get(
+        &self,
+        source: &str,
+        request: http::Request<'_>,
+        index: Option<u32>,
+    ) -> Result<(Response, Permit)> {
+        let mut url = http::parse_url(source)?;
+        let mut redirects = 0;
+        loop {
+            let (tx, rx) = oneshot::channel();
+            self.send(Event::Acquire(url.origin().ascii_serialization(), tx));
+            let permit = self.interruptible(async { Ok(rx.await?) }).await?;
+            if let Some(i) = index {
+                self.send(Event::Progress(i, 0));
+            }
+            match self
+                .interruptible(http::get(&self.client, &url, request))
+                .await?
+            {
+                http::Reply::Response(response) => return Ok((response, permit)),
+                http::Reply::Redirect(next) => {
+                    redirects += 1;
+                    anyhow::ensure!(redirects <= 10, "Too many redirects");
+                    url = next;
+                }
+                http::Reply::Limited(delay) => permit.limited(delay),
+            }
+            if let Some(i) = index {
+                self.send(Event::Waiting(i));
+            }
+        }
     }
 
-    async fn probe(&self, url: &str) -> Result<(http::Probe, SemaphorePermit<'_>)> {
+    async fn probe(&self, url: &str) -> Result<(http::Probe, Permit)> {
         for attempt in 0..ATTEMPTS {
-            let permit = self.acquire().await?;
-            match self.interruptible(http::inspect(&self.client, url)).await {
-                Ok(probe) => return Ok((probe, permit)),
+            let result = self
+                .get(url, http::Request::Probe, None)
+                .await
+                .and_then(|(response, permit)| Ok((http::inspect(response)?, permit)));
+            match result {
+                Ok(probe) => return Ok(probe),
                 Err(e) if http::transient(&e) && attempt + 1 < ATTEMPTS => {
-                    drop(permit);
                     self.delay(0, attempt).await?;
                 }
                 Err(e) => return Err(e),
@@ -185,9 +217,9 @@ impl Transfer {
             Ok(0)
         } else {
             // A 200 response to the probe already contains the full file.
-            let (len, _) = self
-                .request(&p, 0, total, Some((permit, probe.full)))
-                .await?;
+            let first = probe.full.map(move |response| (response, permit));
+            let (len, _, permit) = self.request(&p, 0, total, first).await?;
+            permit.confirmed();
             Ok(len)
         }
     }
@@ -221,12 +253,13 @@ impl Transfer {
     }
 
     async fn part(&self, p: &PartialFile, i: u32) -> Result<(u32, String)> {
-        let (_, hash) = self
+        let (_, hash, permit) = self
             .request(p, i, p.plan.map(|plan| plan.total), None)
             .await?;
         let (tx, rx) = oneshot::channel();
         self.send(Event::Saved(i, hash.clone(), tx));
         rx.await.context("Could not save chunk")?;
+        permit.confirmed();
         Ok((i, hash))
     }
 
@@ -235,19 +268,13 @@ impl Transfer {
         p: &PartialFile,
         i: u32,
         total: Option<u64>,
-        mut first: Option<(SemaphorePermit<'_>, Option<Response>)>,
-    ) -> Result<(u64, String)> {
+        mut first: Option<(Response, Permit)>,
+    ) -> Result<(u64, String, Permit)> {
         for attempt in 0..ATTEMPTS {
-            let (slot, response) = match first.take() {
-                Some(first) => first,
-                None => (self.acquire().await?, None),
-            };
-            self.send(Event::Progress(i, 0));
             let mut written = 0;
-            let result = self.receive(p, i, total, response, &mut written).await;
-            drop(slot);
+            let result = self.receive(p, i, total, first.take(), &mut written).await;
             match result {
-                Ok(hash) => return Ok((written, hash)),
+                Ok((hash, permit)) => return Ok((written, hash, permit)),
                 Err(e) => {
                     // Only range requests can safely repeat after writing bytes.
                     if attempt + 1 == ATTEMPTS
@@ -269,25 +296,27 @@ impl Transfer {
         p: &PartialFile,
         i: u32,
         total: Option<u64>,
-        first: Option<Response>,
+        first: Option<(Response, Permit)>,
         written: &mut u64,
-    ) -> Result<String> {
+    ) -> Result<(String, Permit)> {
         let range = p
             .plan
             .map(|plan| plan.range(i).context("Invalid chunk"))
             .transpose()?;
         let expected = range.as_ref().map(|r| r.end - r.start).or(total);
-        let response = match first {
-            Some(r) => r,
+        let (response, permit) = match first {
+            Some(r) => {
+                self.send(Event::Progress(i, 0));
+                r
+            }
             None => {
-                self.interruptible(http::fetch(
-                    &self.client,
-                    &p.source,
-                    range.clone(),
+                let request = http::Request::File {
+                    source: &p.source,
+                    range: range.as_ref(),
                     total,
-                    p.etag.as_deref(),
-                ))
-                .await?
+                    etag: p.etag.as_deref(),
+                };
+                self.get(&p.source, request, Some(i)).await?
             }
         };
         let mut stream = response.bytes_stream();
@@ -343,6 +372,6 @@ impl Transfer {
         }
         file.get_ref().sync_data().await?;
         files::check(p, total.or(Some(*written)))?;
-        Ok(hash.finalize().to_hex().to_string())
+        Ok((hash.finalize().to_hex().to_string(), permit))
     }
 }
