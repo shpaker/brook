@@ -52,6 +52,18 @@ class Versions(unittest.TestCase):
         ]), self.assertRaises(ValueError):
             version.read_version("HEAD")
 
+    def test_title_edit_can_undo_a_feature_bump(self):
+        for title in ("docs: update readme", "fix: retry downloads"):
+            target = version.next_version("0.2.0", title)
+            with self.subTest(title=title), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                package = 'name = "brook"\nversion = "0.3.0"\n'
+                (root / "Cargo.toml").write_text('[package]\n' + package + 'edition = "2021"\n')
+                (root / "Cargo.lock").write_text('version = 4\n\n[[package]]\n' + package)
+                version.update_files(root, target)
+                files = [(root / f).read_text() for f in version.FILES]
+                self.assertEqual(version.versions(*files), (target, target))
+
 
 class Release(unittest.TestCase):
     def test_changelog(self):

@@ -55,17 +55,27 @@ def check(base, title, head):
     expected = next_version(base, title)
     if head != expected:
         raise ValueError(f"Expected {expected}, found {head}. Wait for the version commit "
-                         f"or run 'cargo set-version {expected}' in your branch.")
+                         f"or set the brook version to {expected} in Cargo.toml and Cargo.lock.")
     return expected
 
 
 def update_files(folder, target):
     # cargo-edit needs a Cargo target, but does not need the actual PR sources.
-    before = versions(*[(folder / f).read_text() for f in FILES])
+    before, locked = versions(*[(folder / f).read_text() for f in FILES])
+    if before != locked or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", before):
+        raise ValueError("Expected matching, stable brook versions")
     (folder / "src").mkdir()
     (folder / "src/main.rs").touch()
     (folder / "src/lib.rs").touch()
-    subprocess.run(["cargo", "set-version", target], cwd=folder, check=True)
+    if tuple(map(int, before.split("."))) > tuple(map(int, target.split("."))):
+        # cargo-edit refuses downgrades. A title edit can undo a prior bump.
+        for path in FILES:
+            file = folder / path
+            old = f'name = "brook"\nversion = "{before}"'
+            new = f'name = "brook"\nversion = "{target}"'
+            file.write_text(file.read_text().replace(old, new, 1))
+    else:
+        subprocess.run(["cargo", "set-version", target], cwd=folder, check=True)
     subprocess.run(["cargo", "metadata", "--locked", "--format-version", "1"],
                    cwd=folder, check=True, stdout=subprocess.DEVNULL)
     if versions(*[(folder / f).read_text() for f in FILES]) != (target, target):
