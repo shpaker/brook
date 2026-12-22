@@ -605,3 +605,238 @@ async fn short_range_retries_only_the_unfinished_chunk() {
     assert!(bytes[..MB].iter().all(|&b| b == 7));
     assert_eq!(&bytes[MB..], b"ABC");
 }
+
+#[tokio::test]
+async fn rate_limit_survives_pause_cancel_and_reopen_for_the_redirect_target() {
+    for header in [Some("3600"), None] {
+        let root = profile();
+        let target = MockServer::start().await;
+        let other = MockServer::start().await;
+        let mut rejection = ResponseTemplate::new(429);
+        if let Some(value) = header {
+            rejection = rejection.insert_header("Retry-After", value);
+        }
+        Mock::given(method("GET"))
+            .respond_with(rejection)
+            .mount(&target)
+            .await;
+        let location = format!("{}/data", target.uri());
+        Mock::given(method("GET"))
+            .respond_with(move |r: &Request| {
+                if r.url.path() == "/redirect" {
+                    ResponseTemplate::new(302).insert_header("location", location.as_str())
+                } else {
+                    ResponseTemplate::new(200).set_body_bytes("ok")
+                }
+            })
+            .mount(&other)
+            .await;
+        let path = root.path();
+        let mut m = DownloadManager::open_in(path).unwrap();
+        add(&m, path, &format!("{}/redirect", other.uri()));
+        let waiting = wait(&mut m, |d| d.retry_after.is_some()).await;
+        assert_eq!(waiting.status, Status::Waiting);
+        assert_eq!(waiting.active, 0);
+        let seconds = waiting.retry_after.unwrap();
+        assert!(if header.is_some() {
+            (3590..=3600).contains(&seconds)
+        } else {
+            (20..=30).contains(&seconds)
+        });
+        m.send(Command::Pause(waiting.id)).unwrap();
+        wait(&mut m, |d| d.status == Status::Paused).await;
+        drop(m);
+
+        let mut m = DownloadManager::open_in(path).unwrap();
+        m.send(Command::Resume(waiting.id)).unwrap();
+        let resumed = wait(&mut m, |d| d.retry_after.is_some()).await;
+        assert!(resumed.retry_after.unwrap() <= seconds);
+        m.send(Command::Cancel(waiting.id)).unwrap();
+        wait(&mut m, |d| d.status == Status::Canceled).await;
+        for i in 0..13 {
+            add(&m, path, &format!("{}/blocked-{i}", target.uri()));
+        }
+        add(&m, path, &format!("{}/unblocked", other.uri()));
+        let done = wait(&mut m, |d| d.status == Status::Completed).await;
+        assert_eq!(fs::read(done.path()).unwrap(), b"ok");
+        assert_eq!(target.received_requests().await.unwrap().len(), 1);
+        m.send(Command::PauseAll).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !m.updates.borrow().paused_all {
+                m.updates.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            m.updates
+                .borrow()
+                .downloads
+                .iter()
+                .filter(|d| d.status == Status::Paused)
+                .count(),
+            13
+        );
+    }
+}
+
+#[tokio::test]
+async fn rate_limit_on_full_get_waits_and_resumes_without_reprobing() {
+    let dir = profile();
+    let server = MockServer::start().await;
+    let attempts = AtomicUsize::new(0);
+    Mock::given(method("GET"))
+        .respond_with(move |r: &Request| {
+            if r.headers.contains_key("range") {
+                ResponseTemplate::new(206)
+                    .insert_header("content-range", "bytes 0-0/3")
+                    .set_body_bytes("x")
+            } else if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                ResponseTemplate::new(429)
+                    .insert_header("retry-after", "1")
+                    .set_body_bytes("ignore me")
+            } else {
+                ResponseTemplate::new(200).set_body_bytes("xyz")
+            }
+        })
+        .mount(&server)
+        .await;
+    let mut m = DownloadManager::open_in(dir.path()).unwrap();
+    let start = std::time::Instant::now();
+    add(&m, dir.path(), &format!("{}/small", server.uri()));
+    let waiting = wait(&mut m, |d| d.retry_after == Some(1)).await;
+    assert_eq!((waiting.active, waiting.bytes), (0, 0));
+    let done = wait(&mut m, |d| d.status == Status::Completed).await;
+    assert!(start.elapsed() >= Duration::from_secs(1));
+    assert_eq!(done.retry_after, None);
+    assert_eq!(fs::read(done.path()).unwrap(), b"xyz");
+    assert_eq!(server.received_requests().await.unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn rate_limit_counts_only_consecutive_refusals_and_preserves_saved_chunks() {
+    let dir = profile();
+    let server = MockServer::start().await;
+    let calls = AtomicUsize::new(0);
+    Mock::given(method("GET"))
+        .respond_with(move |r: &Request| {
+            let tag = "\"v1\"";
+            let range = r.headers["range"].to_str().unwrap();
+            if range == "bytes=0-0" {
+                return ResponseTemplate::new(206)
+                    .insert_header("etag", tag)
+                    .insert_header("content-range", "bytes 0-0/1048579")
+                    .set_body_bytes("A");
+            }
+            assert_eq!(r.headers["if-match"], tag);
+            match calls.fetch_add(1, Ordering::SeqCst) {
+                9 => {
+                    assert_eq!(range, "bytes=0-1048575");
+                    ResponseTemplate::new(206)
+                        .insert_header("etag", tag)
+                        .insert_header("content-range", "bytes 0-1048575/1048579")
+                        .set_body_bytes(vec![b'A'; MB])
+                }
+                20 => {
+                    assert_eq!(range, "bytes=1048576-1048578");
+                    ResponseTemplate::new(206)
+                        .insert_header("etag", tag)
+                        .insert_header("content-range", "bytes 1048576-1048578/1048579")
+                        .set_body_bytes("end")
+                }
+                _ => ResponseTemplate::new(429).insert_header("retry-after", "0"),
+            }
+        })
+        .mount(&server)
+        .await;
+    let mut m = DownloadManager::open_in(dir.path()).unwrap();
+    add(&m, dir.path(), &format!("{}/data", server.uri()));
+    let stopped = wait(&mut m, |d| !d.status.busy()).await;
+    assert_eq!(stopped.status, Status::Interrupted);
+    assert!(stopped.error.as_ref().unwrap().contains("429"));
+    assert!(!stopped.needs_restart);
+    assert_eq!((stopped.saved, stopped.bytes), (1, MB as u64));
+    assert_eq!(server.received_requests().await.unwrap().len(), 21);
+    m.send(Command::Resume(stopped.id)).unwrap();
+    let done = wait(&mut m, |d| d.status == Status::Completed).await;
+    let bytes = fs::read(done.path()).unwrap();
+    assert_eq!(&bytes[..MB], vec![b'A'; MB]);
+    assert_eq!(&bytes[MB..], b"end");
+    assert_eq!(server.received_requests().await.unwrap().len(), 23);
+}
+
+#[tokio::test]
+async fn simultaneous_rate_limits_restart_with_one_range_then_two() {
+    let dir = profile();
+    let server = MockServer::start().await;
+    let calls = AtomicUsize::new(0);
+    let len = 21 * MB;
+    Mock::given(method("GET"))
+        .respond_with(move |r: &Request| {
+            let range = r.headers["range"].to_str().unwrap();
+            let bounds = range.strip_prefix("bytes=").unwrap();
+            let probe = bounds == "0-0";
+            if !probe && calls.fetch_add(1, Ordering::SeqCst) < 2 {
+                return ResponseTemplate::new(429)
+                    .insert_header("retry-after", "1")
+                    .set_delay(Duration::from_millis(200));
+            }
+            ResponseTemplate::new(206)
+                .insert_header("etag", "\"v1\"")
+                .insert_header("content-range", format!("bytes {bounds}/{len}").as_str())
+                .set_delay(Duration::from_millis(if probe { 0 } else { 350 }))
+                .set_body_bytes(vec![1; if probe { 1 } else { MB }])
+        })
+        .mount(&server)
+        .await;
+    let mut m = DownloadManager::open_in(dir.path()).unwrap();
+    add(&m, dir.path(), &format!("{}/parallel", server.uri()));
+    let waiting = wait(&mut m, |d| d.retry_after.is_some()).await;
+    assert_eq!((waiting.active, waiting.saved), (0, 0));
+    assert_eq!(server.received_requests().await.unwrap().len(), 3);
+    let recovering = wait(&mut m, |d| d.active > 0).await;
+    assert_eq!((recovering.active, recovering.saved), (1, 0));
+    let normal = wait(&mut m, |d| d.active == 2).await;
+    assert!(normal.saved > 0);
+    m.send(Command::Pause(normal.id)).unwrap();
+    wait(&mut m, |d| d.status == Status::Paused).await;
+}
+
+#[tokio::test]
+async fn rate_limit_remains_in_force_if_saving_the_deadline_fails() {
+    let dir = profile();
+    let mut m = DownloadManager::open_in(dir.path()).unwrap();
+    let db = rusqlite::Connection::open(dir.path().join("brook.db")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER reject_limit BEFORE INSERT ON settings
+         WHEN json_type(NEW.data,'$.cooldowns') IS NOT NULL
+         BEGIN SELECT RAISE(FAIL, 'disk full'); END;",
+    )
+    .unwrap();
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "3600"))
+        .mount(&server)
+        .await;
+    add(&m, dir.path(), &server.uri());
+    let first = wait(&mut m, |d| d.retry_after.is_some()).await;
+    assert!(m.updates.borrow().unsaved());
+    m.send(Command::Add {
+        url: format!("{}/next", server.uri()),
+        folder: dir.path().into(),
+        set_default: false,
+    })
+    .unwrap();
+    wait(&mut m, |d| d.id != first.id && d.retry_after.is_some()).await;
+    db.execute_batch("DROP TRIGGER reject_limit").unwrap();
+    drop(db);
+    m.send(Command::PauseAll).unwrap();
+    wait(&mut m, |d| d.id == first.id && d.status == Status::Paused).await;
+    assert!(!m.updates.borrow().unsaved());
+    drop(m);
+
+    let mut m = DownloadManager::open_in(dir.path()).unwrap();
+    m.send(Command::Resume(first.id)).unwrap();
+    wait(&mut m, |d| d.retry_after.is_some()).await;
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}

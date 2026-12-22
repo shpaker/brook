@@ -1,3 +1,5 @@
+pub(crate) mod requests;
+
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -12,13 +14,11 @@ use anyhow::{
     ensure,
 };
 use tokio::sync::{
-    Semaphore,
     mpsc,
     watch,
 };
 use uuid::Uuid;
 
-use crate::chunks::LIMIT;
 use crate::db::{
     Db,
     Settings,
@@ -61,6 +61,7 @@ pub struct Snapshot {
     pub selection: Option<(u64, Uuid)>,
     pub notice: Option<(u64, String)>,
     pub paused_all: bool,
+    settings_unsaved: bool,
     pub form_error: Option<(u64, String)>,
 }
 impl Snapshot {
@@ -71,7 +72,7 @@ impl Snapshot {
         self.downloads.iter().any(|d| d.status.busy())
     }
     pub fn unsaved(&self) -> bool {
-        self.downloads.iter().any(|d| d.unsaved)
+        self.settings_unsaved || self.downloads.iter().any(|d| d.unsaved)
     }
     pub fn recent(&self) -> Vec<&Download> {
         let mut rows: Vec<_> = self
@@ -113,16 +114,17 @@ impl DownloadManager {
             notice: None,
             form_error: None,
             paused_all: false,
+            settings_unsaved: false,
         };
         let (output, updates) = watch::channel(snapshot.clone());
         let core = Core {
             db,
+            requests: requests::Queue::restore(&settings.cooldowns),
             settings,
             jobs,
             running: HashMap::new(),
             events,
             client: http::client()?,
-            slots: Arc::new(Semaphore::new(LIMIT)),
             snapshot,
             seq: 0,
             pausing: false,
@@ -159,6 +161,7 @@ impl Drop for DownloadManager {
 }
 
 struct Running {
+    failures: requests::Failures,
     stop: watch::Sender<bool>,
     cancel: bool,
     restart: bool,
@@ -191,7 +194,7 @@ struct Core {
     running: HashMap<Uuid, Running>,
     events: mpsc::UnboundedSender<(Uuid, Event)>,
     client: reqwest::Client,
-    slots: Arc<Semaphore>,
+    requests: requests::Queue,
     snapshot: Snapshot,
     seq: u64,
     pausing: bool,
@@ -220,11 +223,18 @@ impl Core {
                 Some((id, event)) = events.recv() => self.handle_event(id, event),
                 _ = audit.tick() => {
                     self.check_files();
-                    Ok(())
+                    self.save_limits()
                 }
                 _ = tick.tick() => {
+                    let expired = self.requests.expire(&mut self.settings.cooldowns);
+                    self.requests.dispatch(&self.running, &self.events);
                     self.publish(&out);
-                    Ok(())
+                    if expired {
+                        self.snapshot.settings_unsaved = true;
+                        self.save_limits()
+                    } else {
+                        Ok(())
+                    }
                 }
             };
             if let Err(e) = result {
@@ -258,6 +268,27 @@ impl Core {
 
     fn handle_event(&mut self, id: Uuid, event: Event) -> Result<()> {
         self.dirty = true;
+        match event {
+            Event::Acquire(origin, reply) => {
+                self.requests.push(id, origin, reply);
+                self.requests.dispatch(&self.running, &self.events);
+                return Ok(());
+            }
+            Event::Release(release) => {
+                let changed = self.requests.release(
+                    release,
+                    self.running.get_mut(&id),
+                    &mut self.settings.cooldowns,
+                );
+                self.requests.dispatch(&self.running, &self.events);
+                if changed {
+                    self.snapshot.settings_unsaved = true;
+                    self.save_limits()?;
+                }
+                return Ok(());
+            }
+            _ => {}
+        }
         let result = self.report(id, event);
         if let Err(e) = &result
             && let Some(run) = self.running.get_mut(&id)
@@ -266,6 +297,17 @@ impl Core {
             run.stop.send_replace(true);
         }
         result
+    }
+
+    fn save_limits(&mut self) -> Result<()> {
+        if self.snapshot.settings_unsaved {
+            self.db
+                .settings(&self.settings)
+                .context("Could not save server wait times")?;
+            self.snapshot.settings_unsaved = false;
+            self.dirty = true;
+        }
+        Ok(())
     }
 
     fn check_files(&mut self) {
@@ -296,7 +338,23 @@ impl Core {
                 run.tick(&mut job.view);
             }
         }
-        self.snapshot.downloads = self.jobs.iter().map(|j| j.view.clone()).collect();
+        let waits = self.requests.waits();
+        self.snapshot.downloads = self
+            .jobs
+            .iter()
+            .map(|job| {
+                let mut d = job.view.clone();
+                if d.status.busy()
+                    && d.status != Status::Pausing
+                    && d.active == 0
+                    && let Some(&seconds) = waits.get(&d.id)
+                {
+                    d.set_status(Status::Waiting);
+                    d.retry_after = Some(seconds);
+                }
+                d
+            })
+            .collect();
         out.send_replace(self.snapshot.clone());
         self.dirty = false;
     }
@@ -332,6 +390,7 @@ impl Core {
         self.snapshot.paused_all = false;
         let id = match cmd {
             PauseAll => {
+                self.save_limits()?;
                 for job in self.jobs.iter_mut().filter(|j| j.view.unsaved) {
                     self.db.save(job)?;
                     job.view.unsaved = false;
@@ -455,7 +514,6 @@ impl Core {
         let (stop, _) = watch::channel(false);
         let work = Transfer {
             client: self.client.clone(),
-            slots: self.slots.clone(),
             tx: self.events.clone(),
             id,
             stop: stop.clone(),
@@ -464,6 +522,7 @@ impl Core {
         self.running.insert(
             id,
             Running {
+                failures: requests::Failures::default(),
                 stop,
                 cancel: false,
                 restart,
@@ -634,15 +693,20 @@ impl Core {
                 {
                     let _ = files::discard(&p);
                 }
+                let exhausted = run.failures.exhausted();
                 d.set_status(if paused {
                     Status::Paused
-                } else if d.parallel() && (changed || http::transient(&e)) {
+                } else if exhausted || d.parallel() && (changed || http::transient(&e)) {
                     Status::Interrupted
                 } else {
                     Status::Failed
                 });
                 if !paused {
-                    d.error = Some(e.to_string());
+                    d.error = Some(if exhausted {
+                        "Server rate limit (HTTP 429) after 10 attempts".into()
+                    } else {
+                        e.to_string()
+                    });
                 }
             }
         }

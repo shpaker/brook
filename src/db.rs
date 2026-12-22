@@ -32,6 +32,7 @@ use uuid::Uuid;
 use crate::chunks::Policy;
 use crate::download::Job;
 use crate::files;
+use crate::manager::requests::Cooldown;
 
 pub(crate) struct Db {
     conn: Connection,
@@ -42,6 +43,8 @@ pub(crate) struct Settings {
     pub folder: PathBuf,
     pub window: Option<(u32, u32)>,
     pub policy: Policy,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub cooldowns: HashMap<String, Cooldown>,
 }
 
 impl Settings {
@@ -52,6 +55,7 @@ impl Settings {
                 .context("No home folder")?,
             window: None,
             policy: Policy::default(),
+            cooldowns: HashMap::new(),
         };
         let path = config.join("brook.yaml");
         if path.try_exists()? {

@@ -75,6 +75,9 @@ pub struct Download {
     pub inaccessible: bool,
     #[serde(skip)]
     pub unsaved: bool,
+    /// Seconds remaining in a server-wide rate limit, for live snapshots only.
+    #[serde(skip)]
+    pub retry_after: Option<u64>,
 }
 impl Download {
     pub fn path(&self) -> PathBuf {
@@ -109,6 +112,7 @@ impl Download {
             missing: false,
             inaccessible: false,
             unsaved: false,
+            retry_after: None,
         }
     }
     pub(crate) fn set_status(&mut self, status: Status) {
