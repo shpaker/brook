@@ -9,6 +9,11 @@ use gpui::*;
 actions!(brook, [Quit, NewDownload, Close, Search]);
 
 fn main() {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--version")) {
+        println!("Brook {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+
     let app = gpui_platform::application().with_assets(desktop::Icons);
     app.on_reopen(|cx| {
         if let Some(handle) = cx.windows().first().cloned() {
