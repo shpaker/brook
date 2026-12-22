@@ -1,0 +1,651 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{
+    Duration,
+    Instant,
+};
+
+use anyhow::{
+    Context,
+    Result,
+    ensure,
+};
+use tokio::sync::{
+    Semaphore,
+    mpsc,
+    watch,
+};
+use uuid::Uuid;
+
+use crate::chunks::LIMIT;
+use crate::db::{
+    Db,
+    Settings,
+};
+use crate::download::Job;
+use crate::transfer::{
+    Event,
+    Transfer,
+};
+use crate::{
+    Download,
+    Status,
+    files,
+    http,
+};
+
+#[derive(Debug)]
+pub enum Command {
+    Add {
+        url: String,
+        folder: PathBuf,
+        set_default: bool,
+    },
+    Pause(Uuid),
+    Resume(Uuid),
+    Retry(Uuid),
+    Restart(Uuid),
+    Cancel(Uuid),
+    Remove(Uuid),
+    SetFolder(PathBuf),
+    WindowSize(u32, u32),
+    PauseAll,
+}
+
+#[derive(Clone, Debug)]
+pub struct Snapshot {
+    pub downloads: Arc<[Download]>,
+    pub folder: PathBuf,
+    pub window: Option<(u32, u32)>,
+    pub selection: Option<(u64, Uuid)>,
+    pub notice: Option<(u64, String)>,
+    pub paused_all: bool,
+    pub form_error: Option<(u64, String)>,
+}
+impl Snapshot {
+    pub fn get(&self, id: Uuid) -> Option<&Download> {
+        self.downloads.iter().find(|d| d.id == id)
+    }
+    pub fn busy(&self) -> bool {
+        self.downloads.iter().any(|d| d.status.busy())
+    }
+    pub fn unsaved(&self) -> bool {
+        self.downloads.iter().any(|d| d.unsaved)
+    }
+    pub fn recent(&self) -> Vec<&Download> {
+        let mut rows: Vec<_> = self
+            .downloads
+            .iter()
+            .filter(|d| !d.status.queued())
+            .collect();
+        rows.sort_by_key(|d| std::cmp::Reverse(d.finished));
+        rows.truncate(5);
+        rows
+    }
+}
+
+pub struct DownloadManager {
+    tx: Option<mpsc::UnboundedSender<Command>>,
+    pub updates: watch::Receiver<Snapshot>,
+    owner: Option<std::thread::JoinHandle<()>>,
+}
+impl DownloadManager {
+    pub fn open() -> Result<Self> {
+        Self::start(
+            std::env::var_os("BROOK_APP_DIR")
+                .filter(|p| !p.is_empty())
+                .map(PathBuf::from),
+        )
+    }
+    pub fn open_in(folder: impl Into<PathBuf>) -> Result<Self> {
+        Self::start(Some(folder.into()))
+    }
+    fn start(root: Option<PathBuf>) -> Result<Self> {
+        let (db, settings, jobs) = Db::open(root)?;
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (events, reports) = mpsc::unbounded_channel();
+        let snapshot = Snapshot {
+            downloads: jobs.iter().map(|j| j.view.clone()).collect(),
+            folder: settings.folder.clone(),
+            window: settings.window,
+            selection: None,
+            notice: None,
+            form_error: None,
+            paused_all: false,
+        };
+        let (output, updates) = watch::channel(snapshot.clone());
+        let core = Core {
+            db,
+            settings,
+            jobs,
+            running: HashMap::new(),
+            events,
+            client: http::client()?,
+            slots: Arc::new(Semaphore::new(LIMIT)),
+            snapshot,
+            seq: 0,
+            pausing: false,
+            dirty: true,
+        };
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(3)
+            .enable_all()
+            .build()?;
+        let owner = std::thread::Builder::new()
+            .name("brook".into())
+            .spawn(move || rt.block_on(core.run(rx, reports, output)))?;
+        Ok(Self {
+            tx: Some(tx),
+            owner: Some(owner),
+            updates,
+        })
+    }
+    pub fn send(&self, cmd: Command) -> Result<()> {
+        self.tx
+            .as_ref()
+            .unwrap()
+            .send(cmd)
+            .map_err(|_| anyhow::anyhow!("Download manager stopped"))
+    }
+}
+impl Drop for DownloadManager {
+    fn drop(&mut self) {
+        self.tx.take();
+        if let Some(t) = self.owner.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+struct Running {
+    stop: watch::Sender<bool>,
+    cancel: bool,
+    restart: bool,
+    live: HashMap<u32, u64>,
+    last: Instant,
+    sample: Instant,
+    previous: u64,
+    failed: Option<String>,
+}
+impl Running {
+    fn tick(&mut self, d: &mut Download) {
+        let now = Instant::now();
+        if !self.live.is_empty() {
+            d.elapsed_ms += (now - self.last).as_millis() as u64;
+        }
+        self.last = now;
+        if now - self.sample >= Duration::from_millis(500) {
+            d.speed = (d.bytes.saturating_sub(self.previous) as f64
+                / (now - self.sample).as_secs_f64()) as u64;
+            self.sample = now;
+            self.previous = d.bytes;
+        }
+    }
+}
+
+struct Core {
+    db: Db,
+    settings: Settings,
+    jobs: Vec<Job>,
+    running: HashMap<Uuid, Running>,
+    events: mpsc::UnboundedSender<(Uuid, Event)>,
+    client: reqwest::Client,
+    slots: Arc<Semaphore>,
+    snapshot: Snapshot,
+    seq: u64,
+    pausing: bool,
+    dirty: bool,
+}
+impl Core {
+    async fn run(
+        mut self,
+        mut commands: mpsc::UnboundedReceiver<Command>,
+        mut events: mpsc::UnboundedReceiver<(Uuid, Event)>,
+        out: watch::Sender<Snapshot>,
+    ) {
+        let mut tick = tokio::time::interval(Duration::from_millis(80));
+        let mut audit = tokio::time::interval(Duration::from_secs(3));
+        let mut closing = false;
+        loop {
+            let result = tokio::select! {
+                cmd = commands.recv(), if !closing => match cmd {
+                    Some(cmd) => self.handle_command(cmd),
+                    None => {
+                        closing = true;
+                        self.pause_all();
+                        Ok(())
+                    }
+                },
+                Some((id, event)) = events.recv() => self.handle_event(id, event),
+                _ = audit.tick() => {
+                    self.check_files();
+                    Ok(())
+                }
+                _ = tick.tick() => {
+                    self.publish(&out);
+                    Ok(())
+                }
+            };
+            if let Err(e) = result {
+                self.pausing = false;
+                self.snapshot.paused_all = false;
+                self.notice(&e.to_string());
+            }
+            if self.running.is_empty() {
+                if closing {
+                    break;
+                }
+                if self.pausing {
+                    self.pausing = false;
+                    self.snapshot.paused_all = true;
+                    self.dirty = true;
+                }
+            }
+        }
+    }
+
+    fn handle_command(&mut self, cmd: Command) -> Result<()> {
+        self.seq += 1;
+        self.dirty = true;
+        let form = matches!(cmd, Command::Add { .. } | Command::SetFolder(_));
+        let result = self.command(cmd);
+        if form && let Err(e) = &result {
+            self.snapshot.form_error = Some((self.seq, e.to_string()));
+        }
+        result
+    }
+
+    fn handle_event(&mut self, id: Uuid, event: Event) -> Result<()> {
+        self.dirty = true;
+        let result = self.report(id, event);
+        if let Err(e) = &result
+            && let Some(run) = self.running.get_mut(&id)
+        {
+            run.failed = Some(e.to_string());
+            run.stop.send_replace(true);
+        }
+        result
+    }
+
+    fn check_files(&mut self) {
+        for job in &mut self.jobs {
+            let d = &mut job.view;
+            if d.status != Status::Completed {
+                continue;
+            }
+            let (missing, inaccessible) = match d.path().symlink_metadata() {
+                Ok(m) => (false, !m.is_file()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && d.folder.is_dir() => {
+                    (true, false)
+                }
+                Err(_) => (false, true),
+            };
+            self.dirty |= (d.missing, d.inaccessible) != (missing, inaccessible);
+            d.missing = missing;
+            d.inaccessible = inaccessible;
+        }
+    }
+
+    fn publish(&mut self, out: &watch::Sender<Snapshot>) {
+        if !self.dirty && self.running.is_empty() {
+            return;
+        }
+        for job in &mut self.jobs {
+            if let Some(run) = self.running.get_mut(&job.view.id) {
+                run.tick(&mut job.view);
+            }
+        }
+        self.snapshot.downloads = self.jobs.iter().map(|j| j.view.clone()).collect();
+        out.send_replace(self.snapshot.clone());
+        self.dirty = false;
+    }
+
+    fn notice(&mut self, msg: &str) {
+        self.seq += 1;
+        self.snapshot.notice = Some((self.seq, msg.into()));
+        self.dirty = true;
+    }
+    fn index(&self, id: Uuid) -> Result<usize> {
+        self.jobs
+            .iter()
+            .position(|j| j.view.id == id)
+            .context("Download no longer exists")
+    }
+    fn pause_all(&mut self) {
+        self.pausing = true;
+        for job in &mut self.jobs {
+            if let Some(r) = self.running.get_mut(&job.view.id) {
+                job.view.status = Status::Pausing;
+                r.stop.send_replace(true);
+            }
+        }
+    }
+    fn command(&mut self, cmd: Command) -> Result<()> {
+        use Command::*;
+        if let WindowSize(w, h) = cmd {
+            self.settings.window = Some((w, h));
+            self.snapshot.window = self.settings.window;
+            return self.db.settings(&self.settings);
+        }
+        ensure!(!self.pausing, "Pausing downloads");
+        self.snapshot.paused_all = false;
+        let id = match cmd {
+            PauseAll => {
+                for job in self.jobs.iter_mut().filter(|j| j.view.unsaved) {
+                    self.db.save(job)?;
+                    job.view.unsaved = false;
+                }
+                self.pause_all();
+                return Ok(());
+            }
+            SetFolder(folder) => return self.folder(files::folder(&folder)?),
+            Add {
+                url,
+                folder,
+                set_default,
+            } => {
+                let url = http::parse_url(&url)?;
+                let folder = files::folder(&folder)?;
+                if set_default {
+                    self.folder(folder.clone())?;
+                }
+                let view = Download::new(url, folder);
+                if self.duplicate(&view) {
+                    return Ok(());
+                }
+                let id = view.id;
+                let job = Job {
+                    view,
+                    partial: None,
+                };
+                self.jobs.insert(0, job);
+                if let Err(e) = self.start(id, false) {
+                    self.jobs.remove(0);
+                    return Err(e);
+                }
+                self.snapshot.selection = Some((self.seq, id));
+                return Ok(());
+            }
+            Pause(id) | Cancel(id) | Remove(id) | Resume(id) | Retry(id) | Restart(id) => id,
+            WindowSize(..) => unreachable!(),
+        };
+        let idx = self.index(id)?;
+        let d = self.jobs[idx].view.clone();
+        if d.status.resumable() && matches!(cmd, Resume(_) | Retry(_) | Restart(_)) {
+            if self.duplicate(&d) {
+                return Ok(());
+            }
+            let reset = matches!(cmd, Restart(_));
+            ensure!(!d.needs_restart || reset, "Restart confirmation required");
+            if matches!(cmd, Retry(_)) {
+                self.jobs[idx].view.attempts = self.jobs[idx].view.attempts.map(|n| n + 1);
+            }
+            self.start(id, reset)?;
+        } else if matches!(cmd, Pause(_) | Cancel(_)) && d.status.queued() {
+            if let Some(run) = self.running.get_mut(&id) {
+                run.cancel |= matches!(cmd, Cancel(_));
+                self.jobs[idx].view.status = Status::Pausing;
+                run.stop.send_replace(true);
+            } else if matches!(cmd, Cancel(_)) {
+                self.cancel(idx)?
+            }
+        } else if matches!(cmd, Remove(_)) && !d.status.queued() {
+            self.db.remove(id)?;
+            if let Some(p) = self.jobs.remove(idx).partial {
+                self.cleanup(&p);
+            }
+        }
+        Ok(())
+    }
+    fn folder(&mut self, folder: PathBuf) -> Result<()> {
+        self.settings.folder = folder.clone();
+        self.db.settings(&self.settings)?;
+        self.snapshot.folder = folder;
+        self.notice("Default folder updated");
+        Ok(())
+    }
+    fn duplicate(&mut self, d: &Download) -> bool {
+        if let Some(j) = self.jobs.iter().find(|j| {
+            j.view.id != d.id
+                && j.view.status.queued()
+                && j.view.url == d.url
+                && j.view.folder == d.folder
+        }) {
+            self.snapshot.selection = Some((self.seq, j.view.id));
+            self.notice("Already in queue");
+            return true;
+        }
+        false
+    }
+    fn cleanup(&mut self, p: &crate::download::PartialFile) {
+        if let Err(e) = files::discard(p) {
+            self.notice(&format!("Temporary file left in place: {e}"));
+        }
+    }
+
+    fn cancel(&mut self, idx: usize) -> Result<()> {
+        let mut view = self.jobs[idx].view.clone();
+        view.set_status(Status::Canceled);
+        view.saved = 0;
+        view.bytes = 0;
+        view.needs_restart = false;
+        view.unsaved = false;
+        let canceled = Job {
+            view,
+            partial: None,
+        };
+        self.db.save(&canceled)?;
+        let old = std::mem::replace(&mut self.jobs[idx], canceled);
+        if let Some(p) = old.partial {
+            self.cleanup(&p);
+        }
+        Ok(())
+    }
+    fn start(&mut self, id: Uuid, restart: bool) -> Result<()> {
+        let i = self.index(id)?;
+        let job = &mut self.jobs[i];
+        let previous = job.view.clone();
+        job.view.set_status(Status::Queued);
+        if let Err(e) = self.db.save(job) {
+            job.view = previous;
+            return Err(e);
+        }
+        job.view.unsaved = false;
+        let (stop, _) = watch::channel(false);
+        let work = Transfer {
+            client: self.client.clone(),
+            slots: self.slots.clone(),
+            tx: self.events.clone(),
+            id,
+            stop: stop.clone(),
+        };
+        let now = Instant::now();
+        self.running.insert(
+            id,
+            Running {
+                stop,
+                cancel: false,
+                restart,
+                live: HashMap::new(),
+                last: now,
+                sample: now,
+                previous: job.view.bytes,
+                failed: None,
+            },
+        );
+        tokio::spawn(work.run(job.clone(), self.settings.policy, restart));
+        Ok(())
+    }
+    fn report(&mut self, id: Uuid, event: Event) -> Result<()> {
+        let idx = self.index(id)?;
+        if let Event::End(res) = event {
+            let result = self.finish(idx, res);
+            self.jobs[idx].view.unsaved = result.is_err();
+            return result;
+        }
+        let r = self.running.get_mut(&id).context("Download has stopped")?;
+        if let Event::Ready(part, base, total, ack) = event {
+            if *r.stop.borrow() {
+                return Ok(());
+            }
+            let mut j = self.jobs[idx].clone();
+            let d = &mut j.view;
+            let name = files::available(&d.folder, &base, |path| {
+                self.jobs.iter().any(|x| {
+                    x.view.id != id
+                        && (x.view.status.queued() || x.partial.is_some())
+                        && x.view.path() == path
+                })
+            })?;
+            d.name = name;
+            d.total = total;
+            if r.restart {
+                d.bytes = 0;
+                d.saved = 0;
+                d.parts = 0;
+                d.elapsed_ms = 0;
+                d.attempts = d.attempts.map(|n| n + 1);
+                r.previous = 0;
+            }
+            d.needs_restart = false;
+            d.status = Status::Downloading;
+            d.error = None;
+            let old = j.partial.replace(*part);
+            j.checkpoint();
+            self.db.save(&j)?;
+            self.jobs[idx] = j;
+            if r.restart
+                && let Some(p) = old
+            {
+                self.cleanup(&p);
+            }
+            let _ = ack.send(());
+            return Ok(());
+        }
+        let job = &mut self.jobs[idx];
+        let d = &mut job.view;
+        r.tick(d);
+        match event {
+            Event::Progress(i, n) => {
+                let old = r.live.insert(i, n).unwrap_or_default();
+                d.bytes = d.bytes.saturating_sub(old) + n;
+                if d.status != Status::Pausing {
+                    d.status = Status::Downloading;
+                    d.error = None;
+                }
+            }
+            Event::Waiting(i) => {
+                d.bytes = d
+                    .bytes
+                    .saturating_sub(r.live.remove(&i).unwrap_or_default());
+                if r.live.is_empty() && d.status != Status::Pausing {
+                    d.status = Status::Waiting;
+                    d.error = Some("Connection interrupted".into());
+                    d.speed = 0;
+                }
+            }
+            Event::Saved(i, digest, ack) => {
+                let p = job.partial.as_mut().context("Missing partial file")?;
+                let range = p
+                    .plan
+                    .and_then(|plan| plan.range(i))
+                    .context("Invalid chunk")?;
+                ensure!(p.saved.insert(i, digest).is_none(), "Duplicate chunk");
+                d.saved += 1;
+                d.bytes = d
+                    .bytes
+                    .saturating_sub(r.live.remove(&i).unwrap_or_default())
+                    + (range.end - range.start);
+                d.active = r.live.len();
+                self.db.save(job)?;
+                let _ = ack.send(());
+                return Ok(());
+            }
+            _ => unreachable!(),
+        }
+        d.active = r.live.len();
+        Ok(())
+    }
+    fn finish(&mut self, idx: usize, result: Result<u64>) -> Result<()> {
+        let job = &mut self.jobs[idx];
+        let mut run = self
+            .running
+            .remove(&job.view.id)
+            .context("Download stopped")?;
+        run.tick(&mut job.view);
+        job.checkpoint();
+        let d = &mut job.view;
+        if run.cancel {
+            d.set_status(Status::Paused);
+            return self.cancel(idx);
+        }
+        if let Some(message) = run.failed {
+            d.set_status(Status::Failed);
+            d.error = Some(message);
+            self.db.save(job)?;
+            anyhow::bail!("Could not save download state")
+        }
+        match result {
+            Ok(total) => {
+                d.bytes = total;
+                d.total = Some(total);
+                job.partial
+                    .as_mut()
+                    .context("Missing partial file")?
+                    .complete = true;
+                d.set_status(Status::Interrupted);
+                self.db.save(job)?;
+                match files::publish(job) {
+                    Ok(()) => {
+                        let p = job.partial.take().unwrap();
+                        job.view.set_status(Status::Completed);
+                        if let Err(e) = self.db.save(job) {
+                            job.partial = Some(p);
+                            job.view.set_status(Status::Failed);
+                            return Err(e);
+                        }
+                        self.cleanup(&p);
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        job.view.set_status(Status::Failed);
+                        job.view.error = Some(e.to_string());
+                    }
+                }
+            }
+            Err(e) => {
+                let paused = d.status == Status::Pausing;
+                let changed = e.is::<http::Changed>() || e.is::<files::InvalidPartial>();
+                if e.is::<http::Changed>()
+                    && let Some(part) = &mut job.partial
+                {
+                    part.single_on_restart = true;
+                }
+                let stream = job
+                    .partial
+                    .as_ref()
+                    .is_some_and(|p| p.plan.is_none() && !p.complete);
+                d.needs_restart |=
+                    (!paused && changed && job.partial.is_some()) || (stream && d.bytes > 0);
+                if stream
+                    && d.bytes == 0
+                    && let Some(p) = job.partial.take()
+                {
+                    let _ = files::discard(&p);
+                }
+                d.set_status(if paused {
+                    Status::Paused
+                } else if d.parallel() && (changed || http::transient(&e)) {
+                    Status::Interrupted
+                } else {
+                    Status::Failed
+                });
+                if !paused {
+                    d.error = Some(e.to_string());
+                }
+            }
+        }
+        self.db.save(job)
+    }
+}

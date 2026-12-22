@@ -6,10 +6,6 @@ brook.yaml
 **/*.rs.bk
 *.pdb
 
-# Generated from .proto (если понадобится хранить артефакты вне OUT_DIR)
-# *_pb2.py
-# *.pb.rs
-
 # macOS
 .DS_Store
 .AppleDouble

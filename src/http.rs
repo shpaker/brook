@@ -1,0 +1,269 @@
+use std::ops::Range;
+use std::time::Duration;
+
+use anyhow::{
+    Context,
+    Result,
+    ensure,
+};
+use reqwest::header::*;
+use reqwest::{
+    Client,
+    Response,
+    StatusCode,
+};
+use url::Url;
+
+use crate::files;
+
+pub fn parse_url(input: &str) -> Result<Url> {
+    let s = input.trim();
+    let mut url = Url::parse(s).context("Enter an HTTP or HTTPS URL")?;
+    ensure!(
+        matches!(url.scheme(), "http" | "https")
+            && s.get(url.scheme().len()..)
+                .is_some_and(|tail| tail.starts_with("://"))
+            && url.host().is_some()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && !s.chars().any(|c| c.is_control() || c.is_whitespace()),
+        "Enter an HTTP or HTTPS URL"
+    );
+    url.set_fragment(None);
+    Ok(url)
+}
+
+pub(crate) fn client() -> Result<Client> {
+    Ok(Client::builder()
+        .connect_timeout(Duration::from_secs(12))
+        .read_timeout(Duration::from_secs(30))
+        .user_agent(concat!("Brook/", env!("CARGO_PKG_VERSION")))
+        .build()?)
+}
+
+pub(crate) fn strong(tag: &str) -> bool {
+    tag.len() >= 2
+        && tag.starts_with('"')
+        && tag.ends_with('"')
+        && tag[1..tag.len() - 1]
+            .bytes()
+            .all(|b| b == 33 || b >= 35 && b != 127)
+}
+fn header(r: &Response, key: HeaderName) -> Option<&str> {
+    let mut values = r.headers().get_all(key).iter();
+    let value = values.next()?.to_str().ok()?;
+    values.next().is_none().then_some(value)
+}
+fn encoding(r: &Response) -> Result<()> {
+    ensure!(
+        !r.headers().contains_key(CONTENT_ENCODING)
+            || header(r, CONTENT_ENCODING).is_some_and(|v| v.eq_ignore_ascii_case("identity")),
+        "Unsupported content encoding"
+    );
+    Ok(())
+}
+fn content_range(raw: &str, want: &Range<u64>) -> Result<u64> {
+    let (unit, bounds) = raw.split_once(' ').context("Missing range unit")?;
+    let (range, size) = bounds.split_once('/').context("Missing file size")?;
+    ensure!(
+        size.bytes().all(|b| b.is_ascii_digit()),
+        "Invalid file size"
+    );
+    let size = size.parse::<u64>()?;
+    let (first, last) = range.split_once('-').context("Missing range bounds")?;
+    ensure!(
+        unit.eq_ignore_ascii_case("bytes")
+            && range.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+            && first.parse::<u64>()? == want.start
+            && last.parse::<u64>()?.checked_add(1) == Some(want.end)
+            && want.end <= size,
+        "Invalid content range"
+    );
+    Ok(size)
+}
+
+#[derive(Debug)]
+pub(crate) struct Changed;
+impl std::fmt::Display for Changed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The source changed or no longer supports resuming")
+    }
+}
+impl std::error::Error for Changed {}
+
+pub(crate) struct Probe {
+    pub name: String,
+    pub source: String,
+    pub total: Option<u64>,
+    pub etag: Option<String>,
+    pub full: Option<Response>,
+}
+
+fn status(r: &Response) -> Result<()> {
+    r.error_for_status_ref().map_err(|e| e.without_url())?;
+    ensure!(
+        r.status() != StatusCode::OK || !r.headers().contains_key(CONTENT_RANGE),
+        "Unexpected Content-Range in full response"
+    );
+    encoding(r)
+}
+pub(crate) fn transient(e: &anyhow::Error) -> bool {
+    if e.downcast_ref::<std::io::Error>()
+        .is_some_and(|e| e.kind() == std::io::ErrorKind::UnexpectedEof)
+    {
+        return true;
+    }
+    e.downcast_ref::<reqwest::Error>().is_some_and(|e| {
+        e.status()
+            .is_some_and(|s| s.is_server_error() || matches!(s.as_u16(), 408 | 429))
+            || e.is_timeout()
+            || e.is_connect()
+            || e.is_body()
+            || e.is_decode()
+            || e.is_request() && e.status().is_none()
+    })
+}
+pub(crate) async fn inspect(client: &Client, url: &str) -> Result<Probe> {
+    let r = client
+        .get(url)
+        .header(RANGE, "bytes=0-0")
+        .header(ACCEPT_ENCODING, "identity")
+        .send()
+        .await
+        .map_err(|e| e.without_url())?;
+    let name = files::filename(r.url(), header(&r, CONTENT_DISPOSITION));
+    let source = r.url().to_string();
+    if r.status() == StatusCode::RANGE_NOT_SATISFIABLE
+        && header(&r, CONTENT_RANGE) == Some("bytes */0")
+    {
+        return Ok(Probe {
+            name,
+            source,
+            total: Some(0),
+            etag: None,
+            full: None,
+        });
+    }
+    if matches!(r.status().as_u16(), 412 | 416) {
+        return Err(Changed.into());
+    }
+    status(&r)?;
+    match r.status() {
+        StatusCode::OK => Ok(Probe {
+            name,
+            source,
+            total: r.content_length(),
+            etag: None,
+            full: Some(r),
+        }),
+        StatusCode::PARTIAL_CONTENT => {
+            let range = header(&r, CONTENT_RANGE).context("Missing Content-Range")?;
+            if range.eq_ignore_ascii_case("bytes 0-0/*") {
+                return Ok(Probe {
+                    name,
+                    source,
+                    total: None,
+                    etag: None,
+                    full: None,
+                });
+            }
+            let total = content_range(range, &(0..1))?;
+            let etag = header(&r, ETAG).filter(|s| strong(s)).map(str::to_owned);
+            Ok(Probe {
+                name,
+                source,
+                total: Some(total),
+                etag,
+                full: None,
+            })
+        }
+        _ => anyhow::bail!("Unexpected response to range probe"),
+    }
+}
+
+pub(crate) async fn fetch(
+    client: &Client,
+    source: &str,
+    range: Option<Range<u64>>,
+    total: Option<u64>,
+    etag: Option<&str>,
+) -> Result<Response> {
+    let mut req = client.get(source).header(ACCEPT_ENCODING, "identity");
+    if let Some(r) = &range {
+        req = req
+            .header(RANGE, format!("bytes={}-{}", r.start, r.end - 1))
+            .header(IF_MATCH, etag.context("Missing strong ETag")?);
+    }
+    let response = req.send().await.map_err(|e| e.without_url())?;
+    if matches!(response.status().as_u16(), 412 | 416) {
+        return Err(Changed.into());
+    }
+    if range.is_some() && response.status() == StatusCode::OK {
+        return Err(Changed.into());
+    }
+    status(&response)?;
+    if let Some(range) = range {
+        let actual = header(&response, CONTENT_RANGE).and_then(|s| content_range(s, &range).ok());
+        if response.status() != StatusCode::PARTIAL_CONTENT
+            || actual.is_none()
+            || actual != total
+            || response.url().as_str() != source
+            || header(&response, ETAG) != etag
+            || response
+                .content_length()
+                .is_some_and(|n| n != range.end - range.start)
+        {
+            return Err(Changed.into());
+        }
+    } else {
+        ensure!(
+            response.status() == StatusCode::OK,
+            "Expected a complete file"
+        );
+        if let Some(n) = total
+            && response.content_length().is_some_and(|m| m != n)
+        {
+            return Err(Changed.into());
+        }
+    }
+    Ok(response)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn validates_links_before_adding() {
+        for input in [
+            "http:foo",
+            "ftp://files.test",
+            "https://a:b@host",
+            "http://a b",
+        ] {
+            assert!(parse_url(input).is_err());
+        }
+        assert_eq!(
+            parse_url(" HTTPS://Example.org:443/path#frag ")
+                .unwrap()
+                .as_str(),
+            "https://example.org/path"
+        );
+    }
+
+    #[test]
+    fn range_bounds() {
+        for bad in [
+            "bytes 0-10/5",
+            "bytes 0-10/*",
+            "bytes 1-10/11",
+            "bytes 0-11/12",
+            "bytes 0-10/10",
+            "bytes +0-10/11",
+            "bytes 0-10/+11",
+        ] {
+            assert!(content_range(bad, &(0..11)).is_err())
+        }
+        assert_eq!(content_range("bytes 0-10/11", &(0..11)).unwrap(), 11);
+        assert!(strong("\"v1\""));
+        assert!(!strong("W/\"v1\""));
+    }
+}

@@ -1,0 +1,607 @@
+use std::fs;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{
+    AtomicUsize,
+    Ordering,
+};
+use std::time::Duration;
+
+use brook::{
+    Command,
+    Download,
+    DownloadManager,
+    Status,
+};
+use tempfile::{
+    TempDir,
+    tempdir,
+};
+use wiremock::matchers::method;
+use wiremock::{
+    Mock,
+    MockServer,
+    Request,
+    ResponseTemplate,
+};
+
+const MB: usize = 1024 * 1024;
+fn profile() -> TempDir {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("brook.yaml"),
+        "download:\n  piece_size_min_mib: 1\n  piece_size_max_mib: 1\n",
+    )
+    .unwrap();
+    dir
+}
+fn add(m: &DownloadManager, path: &Path, url: &str) {
+    m.send(Command::Add {
+        url: url.into(),
+        folder: path.into(),
+        set_default: true,
+    })
+    .unwrap();
+}
+async fn wait(m: &mut DownloadManager, condition: impl Fn(&Download) -> bool) -> Download {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            m.updates.changed().await.unwrap();
+            if let Some(d) = m.updates.borrow().downloads.iter().find(|d| condition(d)) {
+                return d.clone();
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("Timeout: {:?}", *m.updates.borrow()))
+}
+
+async fn ranges(len: usize, version: Arc<AtomicUsize>) -> MockServer {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(move |r: &Request| {
+            let v = version.load(Ordering::SeqCst);
+            let tag = format!("\"{v}\"");
+            let (start, end) = r.headers["range"].to_str().unwrap()[6..]
+                .split_once('-')
+                .unwrap();
+            let a = start.parse::<usize>().unwrap();
+            let b = end.parse::<usize>().unwrap();
+            if b > 0 {
+                assert_eq!(r.headers["if-match"], tag);
+            }
+            let mut res = ResponseTemplate::new(206)
+                .insert_header("etag", tag.as_str())
+                .insert_header("content-range", format!("bytes {a}-{b}/{len}").as_str());
+            if b > 0 {
+                res = res.set_delay(Duration::from_millis(if a == 0 { 50 } else { 270 }));
+            }
+            res.set_body_bytes(vec![(a / MB + v) as u8; b - a + 1])
+        })
+        .mount(&server)
+        .await;
+    server
+}
+#[tokio::test]
+async fn parallel_pause_restart_and_short_tail() {
+    let root = profile();
+    let path = root.path();
+    let len = 21 * MB + 15;
+    let server = ranges(len, Arc::new(AtomicUsize::new(1))).await;
+    let url = format!("{}/disk.iso", server.uri());
+    let mut m = DownloadManager::open_in(path).unwrap();
+    assert!(DownloadManager::open_in(path).is_err());
+    add(&m, path, &url);
+    add(&m, path, &format!("{url}#again"));
+    let active = wait(&mut m, |d| d.saved > 0 && d.active >= 2).await;
+    assert_eq!(m.updates.borrow().downloads.len(), 1);
+    m.send(Command::Pause(active.id)).unwrap();
+    let paused = wait(&mut m, |d| d.status == Status::Paused).await;
+    assert!(paused.saved > 0 && paused.saved < 22);
+    assert_eq!(paused.active, 0);
+    let count = server.received_requests().await.unwrap().len();
+    tokio::time::sleep(Duration::from_millis(380)).await;
+    assert_eq!(server.received_requests().await.unwrap().len(), count);
+    drop(m);
+    let mut m = DownloadManager::open_in(path).unwrap();
+    assert_eq!(m.updates.borrow().downloads[0].saved, paused.saved);
+    assert_eq!(m.updates.borrow().downloads[0].bytes, paused.bytes);
+    // Pause immediately while the saved chunks are being rechecked.
+    m.send(Command::Resume(active.id)).unwrap();
+    m.send(Command::Pause(active.id)).unwrap();
+    let rechecked = wait(&mut m, |d| d.status == Status::Paused).await;
+    assert!(!rechecked.needs_restart);
+    assert_eq!(rechecked.bytes, paused.bytes);
+    let count = server.received_requests().await.unwrap().len();
+    m.send(Command::Resume(active.id)).unwrap();
+    let done = wait(&mut m, |d| d.status == Status::Completed).await;
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len() - count, 1 + 22 - paused.saved as usize);
+    assert_eq!(done.saved, 22);
+    assert_eq!(done.attempts, Some(1));
+    let bytes = fs::read(done.path()).unwrap();
+    assert_eq!(bytes.len(), len);
+    assert!(
+        bytes
+            .chunks(MB)
+            .enumerate()
+            .all(|(i, c)| c.iter().all(|&b| b == (i + 1) as u8))
+    );
+    m.send(Command::Remove(active.id)).unwrap();
+    drop(m);
+    assert!(done.path().exists());
+    assert!(
+        DownloadManager::open_in(path)
+            .unwrap()
+            .updates
+            .borrow()
+            .downloads
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn changed_version_and_tampered_file_are_not_merged() {
+    for case in 0..3 {
+        let root = profile();
+        let path = root.path();
+        let version = Arc::new(AtomicUsize::new(1));
+        let server = ranges(3 * MB, version.clone()).await;
+        let mut m = DownloadManager::open_in(path).unwrap();
+        add(&m, path, &format!("{}/test.zip", server.uri()));
+        let id = wait(&mut m, |d| d.saved == 1).await.id;
+        m.send(Command::Pause(id)).unwrap();
+        wait(&mut m, |d| d.status == Status::Paused).await;
+        let part = partial_path(path);
+        match case {
+            0 => version.store(2, Ordering::SeqCst),
+            1 => fs::write(&part, b"bad").unwrap(),
+            _ => fs::write(&part, vec![42; 3 * MB]).unwrap(),
+        }
+        let before = fs::read(&part).unwrap();
+        m.send(Command::Resume(id)).unwrap();
+        let failed = wait(&mut m, |d| d.needs_restart).await;
+        assert!(!failed.path().exists());
+        assert_eq!(before, fs::read(&part).unwrap());
+        m.send(Command::Restart(id)).unwrap();
+        let done = wait(&mut m, |d| d.status == Status::Completed).await;
+        assert_eq!(
+            fs::read(done.path()).unwrap()[0],
+            version.load(Ordering::SeqCst) as u8
+        );
+    }
+}
+
+#[tokio::test]
+async fn full_response_never_overwrites_or_appends() {
+    let root = profile();
+    let path = root.path();
+    fs::write(path.join("name.txt"), "old").unwrap();
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header(
+                    "Content-Disposition",
+                    "attachment; filename=\"../name.txt\"",
+                )
+                .set_body_bytes("ABCDEF"),
+        )
+        .mount(&server)
+        .await;
+    let mut m = DownloadManager::open_in(path).unwrap();
+    add(&m, path, &server.uri());
+    let d = wait(&mut m, |d| d.status == Status::Completed).await;
+    assert_eq!(d.name, "name (1).txt");
+    assert_eq!(d.bytes, 6);
+    assert_eq!(fs::read(d.path()).unwrap(), b"ABCDEF");
+    assert_eq!(fs::read(path.join("name.txt")).unwrap(), b"old");
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn cancel_during_retry() {
+    let dir = profile();
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&server)
+        .await;
+    let mut m = DownloadManager::open_in(dir.path()).unwrap();
+    add(&m, dir.path(), &server.uri());
+    let d = wait(&mut m, |d| d.status == Status::Waiting).await;
+    m.send(Command::Cancel(d.id)).unwrap();
+    wait(&mut m, |d| d.status == Status::Canceled).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
+
+// The first connection delivers a partial body. A second full response must
+// never be appended to it, even when the response had no Content-Length.
+#[tokio::test]
+async fn broken_single_stream_requires_explicit_restart() {
+    use std::io::{
+        BufRead,
+        BufReader,
+        Write,
+    };
+    use std::net::TcpListener;
+    for chunked in [false, true] {
+        let dir = profile();
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/movie", server.local_addr().unwrap());
+        let requests = Arc::new(AtomicUsize::new(0));
+        let count = requests.clone();
+        let thread = std::thread::spawn(move || {
+            for (i, stream) in server.incoming().take(2).enumerate() {
+                let mut stream = stream.unwrap();
+                for line in BufReader::new(&stream).lines() {
+                    if line.unwrap().is_empty() {
+                        break;
+                    }
+                }
+                count.fetch_add(1, Ordering::SeqCst);
+                let header = if chunked {
+                    "Transfer-Encoding: chunked"
+                } else {
+                    "Content-Length: 6"
+                };
+                let body = match (i, chunked) {
+                    (0, true) => "3\r\nABC\r\n",
+                    (0, false) => "ABC",
+                    (_, true) => "6\r\nABCDEF\r\n0\r\n\r\n",
+                    _ => "ABCDEF",
+                };
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\n{header}\r\nConnection: close\r\n\r\n{body}"
+                )
+                .unwrap();
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+        let mut m = DownloadManager::open_in(dir.path()).unwrap();
+        add(&m, dir.path(), &url);
+        let d = wait(&mut m, |d| d.status == Status::Failed).await;
+        assert!(d.needs_restart);
+        assert_eq!(d.bytes, 3);
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        assert!(!d.path().exists());
+        m.send(Command::Restart(d.id)).unwrap();
+        let done = wait(&mut m, |d| d.status == Status::Completed).await;
+        assert_eq!(done.bytes, 6);
+        assert_eq!(done.total, Some(6));
+        assert_eq!(done.attempts, Some(2));
+        assert_eq!(fs::read(done.path()).unwrap(), b"ABCDEF");
+        thread.join().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn global_limit_and_pause_all_on_stalled_requests() {
+    let root = profile();
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(|r: &Request| {
+            if r.headers["range"] == "bytes=0-0" {
+                ResponseTemplate::new(206)
+                    .insert_header("content-range", "bytes 0-0/52428800")
+                    .insert_header("etag", "\"v1\"")
+                    .set_body_bytes(vec![1])
+            } else {
+                ResponseTemplate::new(500).set_delay(Duration::from_secs(30))
+            }
+        })
+        .mount(&server)
+        .await;
+    let mut m = DownloadManager::open_in(root.path()).unwrap();
+    for n in 0..6 {
+        add(&m, root.path(), &format!("{}/{n}", server.uri()));
+    }
+    tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            m.updates.changed().await.unwrap();
+            let count = m
+                .updates
+                .borrow()
+                .downloads
+                .iter()
+                .map(|d| d.active)
+                .sum::<usize>();
+            assert!(count <= 12);
+            if count == 12 {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    m.send(Command::PauseAll).unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !m.updates.borrow().paused_all {
+            m.updates.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    drop(m);
+    let reopened = DownloadManager::open_in(root.path()).unwrap();
+    let state = reopened.updates.borrow();
+    assert_eq!(state.downloads.len(), 6);
+    assert!(
+        state
+            .downloads
+            .iter()
+            .all(|d| d.status == Status::Paused && d.active == 0)
+    );
+}
+
+#[tokio::test]
+async fn weak_etag_or_unknown_length_requires_a_single_full_request() {
+    for range_header in ["bytes 0-0/2097152", "bytes 0-0/*"] {
+        let root = profile();
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(move |r: &Request| {
+                if let Some(range) = r.headers.get("range") {
+                    assert_eq!(range, "bytes=0-0");
+                    ResponseTemplate::new(206)
+                        .insert_header("content-range", range_header)
+                        .insert_header("etag", "W/\"weak\"")
+                        .set_body_bytes(vec![0])
+                } else {
+                    ResponseTemplate::new(200).set_body_bytes(vec![5; 2 * MB])
+                }
+            })
+            .mount(&server)
+            .await;
+        let mut m = DownloadManager::open_in(root.path()).unwrap();
+        add(&m, root.path(), &format!("{}/data", server.uri()));
+        let done = wait(&mut m, |d| d.status == Status::Completed).await;
+        assert!(!done.parallel());
+        assert_eq!(fs::read(done.path()).unwrap(), vec![5; 2 * MB]);
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn incompatible_range_responses_never_reach_disk() {
+    for case in 0..4 {
+        let root = profile();
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(move |r: &Request| {
+                if r.headers["range"] == "bytes=0-0" {
+                    return ResponseTemplate::new(206)
+                        .insert_header("content-range", "bytes 0-0/2097152")
+                        .insert_header("etag", "\"v1\"")
+                        .set_body_bytes(vec![1]);
+                }
+                assert_eq!(r.headers["range"], "bytes=0-1048575");
+                let (code, range, tag) = match case {
+                    0 => (200, "bytes 0-1048575/2097152", "\"v1\""),
+                    1 => (206, "bytes 0-10/5", "\"v1\""),
+                    2 => (206, "bytes 0-1048575/2097153", "\"v1\""),
+                    _ => (206, "bytes 0-1048575/2097152", "\"v2\""),
+                };
+                ResponseTemplate::new(code)
+                    .insert_header("content-range", range)
+                    .insert_header("etag", tag)
+                    .set_body_bytes(vec![3; MB])
+            })
+            .mount(&server)
+            .await;
+        let mut m = DownloadManager::open_in(root.path()).unwrap();
+        add(&m, root.path(), &format!("{}/image.iso", server.uri()));
+        let stopped = wait(&mut m, |d| d.needs_restart).await;
+        assert_eq!(stopped.saved, 0);
+        assert!(!stopped.path().exists());
+        let temp = partial_path(root.path());
+        assert_eq!(fs::read(temp).unwrap(), vec![0; 2 * MB]);
+    }
+}
+
+#[tokio::test]
+async fn pause_all_cannot_report_success_until_the_profile_is_saved() {
+    let dir = profile();
+    let mut m = DownloadManager::open_in(dir.path()).unwrap();
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(30)))
+        .mount(&server)
+        .await;
+    add(&m, dir.path(), &server.uri());
+    let id = wait(&mut m, |d| d.status == Status::Queued).await.id;
+    let db = rusqlite::Connection::open(dir.path().join("brook.db")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER reject_pause BEFORE UPDATE ON downloads
+         WHEN json_extract(NEW.data,'$.view.status') = 'Paused'
+         BEGIN SELECT RAISE(FAIL, 'disk full'); END;",
+    )
+    .unwrap();
+    m.send(Command::PauseAll).unwrap();
+    wait(&mut m, |d| d.unsaved).await;
+    assert!(!m.updates.borrow().paused_all);
+    db.execute_batch("DROP TRIGGER reject_pause").unwrap();
+    drop(db);
+    m.send(Command::PauseAll).unwrap();
+    wait(&mut m, |d| !d.unsaved && d.status == Status::Paused).await;
+    assert!(m.updates.borrow().paused_all);
+    drop(m);
+    let reopened = DownloadManager::open_in(dir.path()).unwrap();
+    assert_eq!(
+        reopened.updates.borrow().get(id).unwrap().status,
+        Status::Paused
+    );
+}
+
+fn partial_path(dir: &Path) -> std::path::PathBuf {
+    fs::read_dir(dir)
+        .unwrap()
+        .map(|r| r.unwrap().path())
+        .find(|path| path.extension().is_some_and(|s| s == "brook"))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn unverified_range_is_never_merged_and_restart_uses_a_clean_full_response() {
+    let dir = profile();
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(|r: &Request| {
+            let Some(range) = r.headers.get("range") else {
+                return ResponseTemplate::new(200).set_body_bytes(vec![9; 2 * MB]);
+            };
+            match range.to_str().unwrap() {
+                "bytes=0-0" => ResponseTemplate::new(206)
+                    .insert_header("content-range", "bytes 0-0/2097152")
+                    .insert_header("etag", "\"v1\"")
+                    .set_body_bytes(vec![1]),
+                "bytes=0-1048575" => ResponseTemplate::new(206)
+                    .insert_header("content-range", "bytes 0-1048575/2097152")
+                    .insert_header("etag", "\"v1\"")
+                    .set_body_bytes(vec![1; MB]),
+                _ => ResponseTemplate::new(206)
+                    .insert_header("content-range", "bytes 1048576-2097151/2097152")
+                    .set_body_bytes(vec![9; MB]),
+            }
+        })
+        .mount(&server)
+        .await;
+    let mut m = DownloadManager::open_in(dir.path()).unwrap();
+    add(&m, dir.path(), &format!("{}/data", server.uri()));
+    let d = wait(&mut m, |d| !d.status.busy()).await;
+    assert!(!d.path().exists(), "mixed versions published");
+    assert!(d.needs_restart);
+    assert_eq!((d.bytes, d.saved), (MB as u64, 1));
+    drop(m);
+    let mut m = DownloadManager::open_in(dir.path()).unwrap();
+    m.send(Command::Restart(d.id)).unwrap();
+    let done = wait(&mut m, |d| d.attempts == Some(2) && !d.status.busy()).await;
+    assert_eq!(done.status, Status::Completed);
+    assert_eq!(fs::read(done.path()).unwrap(), vec![9; 2 * MB]);
+}
+
+#[tokio::test]
+async fn edited_chunk_during_transfer_must_not_be_published() {
+    use std::io::Write;
+    let dir = profile();
+    let server = ranges(3 * MB, Arc::new(AtomicUsize::new(1))).await;
+    let mut m = DownloadManager::open_in(dir.path()).unwrap();
+    add(&m, dir.path(), &format!("{}/archive.zip", server.uri()));
+    wait(&mut m, |d| d.saved == 1).await;
+    let path = partial_path(dir.path());
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .write_all(b"changed")
+        .unwrap();
+    let d = wait(&mut m, |d| !d.status.busy()).await;
+    assert!(!d.path().exists(), "corrupt file published");
+    assert!(d.needs_restart);
+    assert!(path.exists());
+}
+
+#[tokio::test]
+async fn rejected_cancel_keeps_the_file_and_persisted_progress() {
+    let dir = profile();
+    let mut m = DownloadManager::open_in(dir.path()).unwrap();
+    let server = ranges(3 * MB, Arc::new(AtomicUsize::new(1))).await;
+    add(&m, dir.path(), &format!("{}/archive.zip", server.uri()));
+    let id = wait(&mut m, |d| d.saved == 1).await.id;
+    m.send(Command::Pause(id)).unwrap();
+    let paused = wait(&mut m, |d| d.status == Status::Paused).await;
+    let path = partial_path(dir.path());
+    let db = rusqlite::Connection::open(dir.path().join("brook.db")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER reject_cancel BEFORE UPDATE ON downloads
+        WHEN json_extract(NEW.data,'$.view.status') = 'Canceled'
+        BEGIN SELECT RAISE(FAIL, 'disk full'); END;",
+    )
+    .unwrap();
+    m.send(Command::Cancel(id)).unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !m
+            .updates
+            .borrow()
+            .notice
+            .as_ref()
+            .is_some_and(|(_, s)| s.contains("disk full"))
+        {
+            m.updates.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        path.exists(),
+        "cancellation lost progress despite failed commit"
+    );
+    assert_eq!(m.updates.borrow().get(id).unwrap().status, Status::Paused);
+    drop(m);
+    let mut m = DownloadManager::open_in(dir.path()).unwrap();
+    assert_eq!(m.updates.borrow().get(id).unwrap().bytes, paused.bytes);
+    db.execute_batch("DROP TRIGGER reject_cancel").unwrap();
+    m.send(Command::Cancel(id)).unwrap();
+    wait(&mut m, |d| d.status == Status::Canceled).await;
+    assert!(!path.exists());
+}
+
+// A well-formed chunked body can still end before the declared Content-Range.
+// Only the short tail should be requested again.
+#[tokio::test]
+async fn short_range_retries_only_the_unfinished_chunk() {
+    use std::io::{
+        BufRead,
+        BufReader,
+        Write,
+    };
+    use std::net::TcpListener;
+    let dir = profile();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/data", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        for (i, range) in ["0-0", "0-1048575", "1048576-1048578", "1048576-1048578"]
+            .iter()
+            .enumerate()
+        {
+            let (mut stream, _) = listener.accept().unwrap();
+            let headers = BufReader::new(&stream)
+                .lines()
+                .map(Result::unwrap)
+                .take_while(|line| !line.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n")
+                .to_lowercase();
+            assert!(headers.contains(&format!("range: bytes={range}")));
+            if i > 0 {
+                assert!(headers.contains("if-match: \"v1\""));
+            }
+            let body = match i {
+                0 => vec![7],
+                1 => vec![7; MB],
+                2 => b"X".to_vec(),
+                _ => b"ABC".to_vec(),
+            };
+            write!(
+                stream,
+                "HTTP/1.1 206 Partial Content\r\nConnection: close\r\nETag: \"v1\"\r\n\
+                Content-Range: bytes {range}/1048579\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n",
+                body.len()
+            )
+            .unwrap();
+            stream.write_all(&body).unwrap();
+            stream.write_all(b"\r\n0\r\n\r\n").unwrap();
+        }
+    });
+    let mut m = DownloadManager::open_in(dir.path()).unwrap();
+    add(&m, dir.path(), &url);
+    let d = wait(&mut m, |d| !d.status.busy()).await;
+    assert_eq!(d.status, Status::Completed);
+    server.join().unwrap();
+    assert_eq!((d.bytes, d.saved), (1048579, 2));
+    let bytes = fs::read(d.path()).unwrap();
+    assert!(bytes[..MB].iter().all(|&b| b == 7));
+    assert_eq!(&bytes[MB..], b"ABC");
+}

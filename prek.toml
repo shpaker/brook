@@ -36,11 +36,4 @@ language = "system"
 entry = "cargo clippy"
 types = ["rust"]
 pass_filenames = false
-args = ["--", "-D", "warnings"]
-
-[[repos.hooks]]
-id = "protolint"
-name = "protolint"
-language = "system"
-entry = "protolint lint"
-files = "\\.proto$"
+args = ["--all-targets", "--", "-D", "warnings"]
