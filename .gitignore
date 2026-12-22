@@ -2,6 +2,8 @@ brook.yaml
 
 # Rust
 /target/
+/dist/
+__pycache__/
 **/target/
 **/*.rs.bk
 *.pdb

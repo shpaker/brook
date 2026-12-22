@@ -1,0 +1,68 @@
+name: Update PR version
+on:
+  pull_request_target:
+    branches: [main]
+    types: [opened, reopened, synchronize, edited, ready_for_review]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: version-write-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  update:
+    if: >-
+      github.repository == 'shpaker/brook' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.head.ref != 'main' &&
+      github.event.pull_request.user.login != 'dependabot[bot]'
+    runs-on: ubuntu-24.04
+    environment: brook-version
+    steps:
+      # Only run the workflow and scripts from main. Do not check out the PR.
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+      - name: Read the PR objects without changing the working tree
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: git fetch --no-tags --depth=1 origin "$HEAD_SHA"
+      - id: plan
+        run: python3 .github/scripts/version.py prepare
+      - if: steps.plan.outputs.target
+        run: cargo install cargo-edit --locked --version 0.13.14 --bin cargo-set-version
+      - if: steps.plan.outputs.target
+        id: bump
+        env:
+          VERSION: ${{ steps.plan.outputs.target }}
+          GIT_AUTHOR_NAME: github-actions[bot]
+          GIT_AUTHOR_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+          GIT_COMMITTER_NAME: github-actions[bot]
+          GIT_COMMITTER_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+        run: python3 .github/scripts/version.py commit "$VERSION"
+      - name: Push only if the PR is still current
+        if: steps.bump.outputs.commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          BRANCH: ${{ github.event.pull_request.head.ref }}
+          COMMIT: ${{ steps.bump.outputs.commit }}
+          DEPLOY_KEY: ${{ secrets.BROOK_VERSION_KEY }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" | jq -e --slurpfile event "$GITHUB_EVENT_PATH" '
+            .state == "open" and .base.ref == "main" and
+            .head.sha == $event[0].pull_request.head.sha and
+            .base.sha == $event[0].pull_request.base.sha and
+            .title == $event[0].pull_request.title' >/dev/null
+          umask 077
+          key="$RUNNER_TEMP/version-key"
+          trap 'unlink "$key"' EXIT
+          printf '%s\n' "$DEPLOY_KEY" > "$key"
+          unset DEPLOY_KEY
+          echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$RUNNER_TEMP/known_hosts"
+          export GIT_SSH_COMMAND="ssh -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$RUNNER_TEMP/known_hosts -i $key"
+          git push git@github.com:shpaker/brook.git "$COMMIT:refs/heads/$BRANCH"

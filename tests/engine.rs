@@ -44,7 +44,14 @@ fn add(m: &DownloadManager, path: &Path, url: &str) {
     .unwrap();
 }
 async fn wait(m: &mut DownloadManager, condition: impl Fn(&Download) -> bool) -> Download {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    wait_with_timeout(m, Duration::from_secs(10), condition).await
+}
+async fn wait_with_timeout(
+    m: &mut DownloadManager,
+    timeout: Duration,
+    condition: impl Fn(&Download) -> bool,
+) -> Download {
+    tokio::time::timeout(timeout, async {
         loop {
             m.updates.changed().await.unwrap();
             if let Some(d) = m.updates.borrow().downloads.iter().find(|d| condition(d)) {
@@ -114,7 +121,12 @@ async fn parallel_pause_restart_and_short_tail() {
     assert_eq!(rechecked.bytes, paused.bytes);
     let count = server.received_requests().await.unwrap().len();
     m.send(Command::Resume(active.id)).unwrap();
-    let done = wait(&mut m, |d| d.status == Status::Completed).await;
+    // Each remaining part includes a delayed response and a disk sync.
+    // On Windows runners the last sync can take us past the usual 10 s.
+    let done = wait_with_timeout(&mut m, Duration::from_secs(60), |d| {
+        d.status == Status::Completed
+    })
+    .await;
     let requests = server.received_requests().await.unwrap();
     assert_eq!(requests.len() - count, 1 + 22 - paused.saved as usize);
     assert_eq!(done.saved, 22);

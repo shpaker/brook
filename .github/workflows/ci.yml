@@ -4,6 +4,9 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   fmt:
     runs-on: ubuntu-latest
@@ -11,16 +14,17 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
       - run: rustup toolchain install nightly --profile minimal --component rustfmt
       - run: cargo +nightly fmt --check
+      - run: python3 -m unittest discover -s .github/scripts
 
   protolint:
-    runs-on: macos-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
       - name: Lint tracked protocol definitions
         run: |
           if git ls-files -- '*.proto' | grep -q .; then
-            brew install protolint
-            git ls-files -z -- '*.proto' | xargs -0 protolint lint
+            go install github.com/yoheimuta/protolint/cmd/protolint@v0.60.0
+            git ls-files -z -- '*.proto' | xargs -0 "$(go env GOPATH)/bin/protolint" lint
           else
             echo "No protocol definitions in this revision."
           fi
@@ -52,7 +56,26 @@ jobs:
       - run: cargo test --locked
       - if: runner.os == 'Linux'
         run: cargo test --locked --no-default-features --test profile resume_sparse_gib -- --ignored
-      - run: cargo build --locked --release
+      - if: runner.os == 'macOS'
+        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
+        with:
+          tool: just@1.60.0
+      - if: runner.os == 'macOS'
+        run: just app
+      - if: runner.os != 'macOS'
+        run: cargo build --locked --release
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - run: python .github/scripts/package.py
+      - if: github.event_name == 'push'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: brook-${{ runner.os }}
+          path: dist/*
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
 
   # Keep a stable required check across all platform names and matrix changes.
   test:
@@ -62,3 +85,26 @@ jobs:
     steps:
       - name: Require tests and release builds on every platform
         run: test "${{ needs.desktop.result }}" = success
+
+  publish:
+    if: github.event_name == 'push' && github.repository == 'shpaker/brook'
+    needs: [fmt, protolint, clippy, test]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      pull-requests: read
+    concurrency: publish-${{ github.sha }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: brook-*
+          merge-multiple: true
+          path: dist
+      - run: python3 .github/scripts/publish.py
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INITIAL_PR: ${{ vars.BROOK_INITIAL_PR }}
