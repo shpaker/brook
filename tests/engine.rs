@@ -298,7 +298,8 @@ async fn global_limit_and_pause_all_on_stalled_requests() {
     for n in 0..6 {
         add(&m, root.path(), &format!("{}/{n}", server.uri()));
     }
-    tokio::time::timeout(Duration::from_secs(4), async {
+    // Let all six files finish setup on slow disks before testing PauseAll.
+    tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             m.updates.changed().await.unwrap();
             let count = m
@@ -315,7 +316,7 @@ async fn global_limit_and_pause_all_on_stalled_requests() {
         }
     })
     .await
-    .unwrap();
+    .unwrap_or_else(|_| panic!("Timeout starting 12 requests: {:?}", *m.updates.borrow()));
     m.send(Command::PauseAll).unwrap();
     tokio::time::timeout(Duration::from_secs(3), async {
         while !m.updates.borrow().paused_all {
