@@ -365,6 +365,49 @@ async fn weak_etag_or_unknown_length_requires_a_single_full_request() {
 }
 
 #[tokio::test]
+async fn rejected_if_match_without_saved_chunks_falls_back_to_one_full_response() {
+    let root = profile();
+    let server = MockServer::start().await;
+    let probes = AtomicUsize::new(0);
+    Mock::given(method("GET"))
+        .respond_with(move |r: &Request| {
+            match r.headers.get("range").map(|v| v.to_str().unwrap()) {
+                Some("bytes=0-0") => {
+                    // The next probe may hit another edge with a different ETag.
+                    let version = probes.fetch_add(1, Ordering::SeqCst) + 1;
+                    ResponseTemplate::new(206)
+                        .insert_header("content-range", "bytes 0-0/2097152")
+                        .insert_header("etag", format!("\"v{version}\"").as_str())
+                        .set_body_bytes(vec![version as u8])
+                }
+                Some("bytes=0-1048575") => {
+                    assert_eq!(r.headers["if-match"], "\"v1\"");
+                    ResponseTemplate::new(412).set_body_bytes("Precondition Failed")
+                }
+                None => {
+                    assert!(!r.headers.contains_key("if-match"));
+                    ResponseTemplate::new(200)
+                        .insert_header("etag", "\"v2\"")
+                        .set_body_bytes(vec![2; 2 * MB])
+                }
+                _ => panic!("unexpected range"),
+            }
+        })
+        .mount(&server)
+        .await;
+    let mut m = DownloadManager::open_in(root.path()).unwrap();
+    add(&m, root.path(), &format!("{}/image+1.img.gz", server.uri()));
+    let done = wait(&mut m, |d| !d.status.busy()).await;
+    assert_eq!(done.status, Status::Completed);
+    assert!(!done.parallel() && !done.needs_restart);
+    assert_eq!((done.saved, done.bytes), (0, (2 * MB) as u64));
+    assert_eq!(fs::read(done.path()).unwrap(), vec![2; 2 * MB]);
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 4);
+    assert!(!requests.last().unwrap().headers.contains_key("range"));
+}
+
+#[tokio::test]
 async fn incompatible_range_responses_never_reach_disk() {
     for case in 0..4 {
         let root = profile();
@@ -445,10 +488,24 @@ fn partial_path(dir: &Path) -> std::path::PathBuf {
 
 #[tokio::test]
 async fn unverified_range_is_never_merged_and_restart_uses_a_clean_full_response() {
+    check_rejected_tail(
+        ResponseTemplate::new(206)
+            .insert_header("content-range", "bytes 1048576-2097151/2097152")
+            .set_body_bytes(vec![9; MB]),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn rejected_if_match_after_a_saved_chunk_preserves_progress() {
+    check_rejected_tail(ResponseTemplate::new(412)).await;
+}
+
+async fn check_rejected_tail(tail: ResponseTemplate) {
     let dir = profile();
     let server = MockServer::start().await;
     Mock::given(method("GET"))
-        .respond_with(|r: &Request| {
+        .respond_with(move |r: &Request| {
             let Some(range) = r.headers.get("range") else {
                 return ResponseTemplate::new(200).set_body_bytes(vec![9; 2 * MB]);
             };
@@ -461,9 +518,7 @@ async fn unverified_range_is_never_merged_and_restart_uses_a_clean_full_response
                     .insert_header("content-range", "bytes 0-1048575/2097152")
                     .insert_header("etag", "\"v1\"")
                     .set_body_bytes(vec![1; MB]),
-                _ => ResponseTemplate::new(206)
-                    .insert_header("content-range", "bytes 1048576-2097151/2097152")
-                    .set_body_bytes(vec![9; MB]),
+                _ => tail.clone(),
             }
         })
         .mount(&server)
@@ -474,6 +529,9 @@ async fn unverified_range_is_never_merged_and_restart_uses_a_clean_full_response
     assert!(!d.path().exists(), "mixed versions published");
     assert!(d.needs_restart);
     assert_eq!((d.bytes, d.saved), (MB as u64, 1));
+    let bytes = fs::read(partial_path(dir.path())).unwrap();
+    assert_eq!(&bytes[..MB], vec![1; MB]);
+    assert_eq!(&bytes[MB..], vec![0; MB]);
     drop(m);
     let mut m = DownloadManager::open_in(dir.path()).unwrap();
     m.send(Command::Restart(d.id)).unwrap();
