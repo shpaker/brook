@@ -157,7 +157,7 @@ impl Transfer {
                 return d.total.context("Missing file size");
             }
             if part.plan.is_none() {
-                return Err(Changed.into());
+                return Err(Changed::Source.into());
             }
             old = Some(part);
         }
@@ -168,7 +168,9 @@ impl Transfer {
         let name = if fresh { probe.name } else { d.name };
         let single = restart
             && old.as_ref().is_some_and(|p| {
-                p.single_on_restart && p.source == probe.source && p.etag == probe.etag
+                // A CDN can alternate validators even between consecutive probes.
+                p.single_on_restart
+                    && (p.saved.is_empty() || p.source == probe.source && p.etag == probe.etag)
             });
         let p = if let Some(part) = old.filter(|_| !restart) {
             if part.source != probe.source
@@ -176,7 +178,7 @@ impl Transfer {
                 || part.etag != probe.etag
                 || total != d.total
             {
-                return Err(Changed.into());
+                return Err(Changed::Source.into());
             }
             part
         } else {

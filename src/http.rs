@@ -88,7 +88,10 @@ fn content_range(raw: &str, want: &Range<u64>) -> Result<u64> {
 }
 
 #[derive(Debug)]
-pub(crate) struct Changed;
+pub(crate) enum Changed {
+    Source,
+    IfMatchFailed,
+}
 impl std::fmt::Display for Changed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("The source changed or no longer supports resuming")
@@ -176,7 +179,7 @@ pub(crate) fn inspect(r: Response) -> Result<Probe> {
         });
     }
     if matches!(r.status().as_u16(), 412 | 416) {
-        return Err(Changed.into());
+        return Err(Changed::Source.into());
     }
     status(&r)?;
     match r.status() {
@@ -245,11 +248,11 @@ pub(crate) async fn get(client: &Client, url: &Url, request: Request<'_>) -> Res
             .header(IF_MATCH, etag.context("Missing strong ETag")?);
     }
     let response = req.send().await.map_err(|e| e.without_url())?;
-    if matches!(response.status().as_u16(), 412 | 416) {
-        return Err(Changed.into());
-    }
-    if range.is_some() && response.status() == StatusCode::OK {
-        return Err(Changed.into());
+    match (response.status(), range.is_some()) {
+        (StatusCode::PRECONDITION_FAILED, true) => return Err(Changed::IfMatchFailed.into()),
+        (StatusCode::PRECONDITION_FAILED | StatusCode::RANGE_NOT_SATISFIABLE, _)
+        | (StatusCode::OK, true) => return Err(Changed::Source.into()),
+        _ => {}
     }
     let response = match reply(response)? {
         Reply::Response(response) => response,
@@ -267,7 +270,7 @@ pub(crate) async fn get(client: &Client, url: &Url, request: Request<'_>) -> Res
                 .content_length()
                 .is_some_and(|n| n != range.end - range.start)
         {
-            return Err(Changed.into());
+            return Err(Changed::Source.into());
         }
     } else {
         ensure!(
@@ -277,7 +280,7 @@ pub(crate) async fn get(client: &Client, url: &Url, request: Request<'_>) -> Res
         if let Some(n) = total
             && response.content_length().is_some_and(|m| m != n)
         {
-            return Err(Changed.into());
+            return Err(Changed::Source.into());
         }
     }
     Ok(Reply::Response(response))

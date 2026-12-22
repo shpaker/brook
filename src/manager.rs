@@ -676,10 +676,19 @@ impl Core {
             Err(e) => {
                 let paused = d.status == Status::Pausing;
                 let changed = e.is::<http::Changed>() || e.is::<files::InvalidPartial>();
-                if e.is::<http::Changed>()
+                if let Some(reason) = e.downcast_ref::<http::Changed>()
                     && let Some(part) = &mut job.partial
                 {
                     part.single_on_restart = true;
+                    // All range writers have stopped and their Saved events have been processed.
+                    if matches!(reason, http::Changed::IfMatchFailed)
+                        && !paused
+                        && part.saved.is_empty()
+                    {
+                        d.set_status(Status::Interrupted);
+                        let id = d.id;
+                        return self.start(id, true);
+                    }
                 }
                 let stream = job
                     .partial
