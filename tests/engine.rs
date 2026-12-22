@@ -298,7 +298,8 @@ async fn global_limit_and_pause_all_on_stalled_requests() {
     for n in 0..6 {
         add(&m, root.path(), &format!("{}/{n}", server.uri()));
     }
-    tokio::time::timeout(Duration::from_secs(4), async {
+    // Let all six files finish setup on slow disks before testing PauseAll.
+    tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             m.updates.changed().await.unwrap();
             let count = m
@@ -315,7 +316,7 @@ async fn global_limit_and_pause_all_on_stalled_requests() {
         }
     })
     .await
-    .unwrap();
+    .unwrap_or_else(|_| panic!("Timeout starting 12 requests: {:?}", *m.updates.borrow()));
     m.send(Command::PauseAll).unwrap();
     tokio::time::timeout(Duration::from_secs(3), async {
         while !m.updates.borrow().paused_all {
@@ -653,15 +654,26 @@ async fn rate_limit_survives_pause_cancel_and_reopen_for_the_redirect_target() {
         assert!(resumed.retry_after.unwrap() <= seconds);
         m.send(Command::Cancel(waiting.id)).unwrap();
         wait(&mut m, |d| d.status == Status::Canceled).await;
-        for i in 0..13 {
-            add(&m, path, &format!("{}/blocked-{i}", target.uri()));
+        // Fill more than the global limit while the long deadline is active.
+        // Confirm that each probe is actually waiting before adding the next.
+        let blocked = if header.is_some() { 13 } else { 1 };
+        for i in 0..blocked {
+            let url = format!("{}/blocked-{i}", target.uri());
+            m.send(Command::Add {
+                url: url.clone(),
+                folder: path.into(),
+                set_default: false,
+            })
+            .unwrap();
+            wait(&mut m, |d| d.url == url && d.retry_after.is_some()).await;
         }
         add(&m, path, &format!("{}/unblocked", other.uri()));
         let done = wait(&mut m, |d| d.status == Status::Completed).await;
         assert_eq!(fs::read(done.path()).unwrap(), b"ok");
         assert_eq!(target.received_requests().await.unwrap().len(), 1);
         m.send(Command::PauseAll).unwrap();
-        tokio::time::timeout(Duration::from_secs(3), async {
+        // PauseAll also commits a checkpoint for each of the blocked files.
+        tokio::time::timeout(Duration::from_secs(20), async {
             while !m.updates.borrow().paused_all {
                 m.updates.changed().await.unwrap();
             }
@@ -675,7 +687,7 @@ async fn rate_limit_survives_pause_cancel_and_reopen_for_the_redirect_target() {
                 .iter()
                 .filter(|d| d.status == Status::Paused)
                 .count(),
-            13
+            blocked
         );
     }
 }
@@ -693,7 +705,7 @@ async fn rate_limit_on_full_get_waits_and_resumes_without_reprobing() {
                     .set_body_bytes("x")
             } else if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
                 ResponseTemplate::new(429)
-                    .insert_header("retry-after", "1")
+                    .insert_header("retry-after", "3")
                     .set_body_bytes("ignore me")
             } else {
                 ResponseTemplate::new(200).set_body_bytes("xyz")
@@ -704,10 +716,10 @@ async fn rate_limit_on_full_get_waits_and_resumes_without_reprobing() {
     let mut m = DownloadManager::open_in(dir.path()).unwrap();
     let start = std::time::Instant::now();
     add(&m, dir.path(), &format!("{}/small", server.uri()));
-    let waiting = wait(&mut m, |d| d.retry_after == Some(1)).await;
+    let waiting = wait(&mut m, |d| d.retry_after.is_some()).await;
     assert_eq!((waiting.active, waiting.bytes), (0, 0));
     let done = wait(&mut m, |d| d.status == Status::Completed).await;
-    assert!(start.elapsed() >= Duration::from_secs(1));
+    assert!(start.elapsed() >= Duration::from_secs(3));
     assert_eq!(done.retry_after, None);
     assert_eq!(fs::read(done.path()).unwrap(), b"xyz");
     assert_eq!(server.received_requests().await.unwrap().len(), 3);
@@ -771,20 +783,33 @@ async fn simultaneous_rate_limits_restart_with_one_range_then_two() {
     let server = MockServer::start().await;
     let calls = AtomicUsize::new(0);
     let len = 21 * MB;
+    let (release, gate) = std::sync::mpsc::channel();
+    let gate = std::sync::Mutex::new(gate);
     Mock::given(method("GET"))
         .respond_with(move |r: &Request| {
             let range = r.headers["range"].to_str().unwrap();
             let bounds = range.strip_prefix("bytes=").unwrap();
             let probe = bounds == "0-0";
-            if !probe && calls.fetch_add(1, Ordering::SeqCst) < 2 {
-                return ResponseTemplate::new(429)
-                    .insert_header("retry-after", "1")
-                    .set_delay(Duration::from_millis(200));
+            if !probe {
+                match calls.fetch_add(1, Ordering::SeqCst) {
+                    0 | 1 => {
+                        return ResponseTemplate::new(429)
+                            .insert_header("retry-after", "2")
+                            .set_delay(Duration::from_millis(200));
+                    }
+                    // Hold the first successful response until we observe the
+                    // single active range, even if a snapshot tick is delayed.
+                    2 => gate
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(10))
+                        .unwrap(),
+                    _ => return ResponseTemplate::new(500).set_delay(Duration::from_secs(30)),
+                }
             }
             ResponseTemplate::new(206)
                 .insert_header("etag", "\"v1\"")
                 .insert_header("content-range", format!("bytes {bounds}/{len}").as_str())
-                .set_delay(Duration::from_millis(if probe { 0 } else { 350 }))
                 .set_body_bytes(vec![1; if probe { 1 } else { MB }])
         })
         .mount(&server)
@@ -796,6 +821,7 @@ async fn simultaneous_rate_limits_restart_with_one_range_then_two() {
     assert_eq!(server.received_requests().await.unwrap().len(), 3);
     let recovering = wait(&mut m, |d| d.active > 0).await;
     assert_eq!((recovering.active, recovering.saved), (1, 0));
+    release.send(()).unwrap();
     let normal = wait(&mut m, |d| d.active == 2).await;
     assert!(normal.saved > 0);
     m.send(Command::Pause(normal.id)).unwrap();

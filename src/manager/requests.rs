@@ -245,6 +245,11 @@ impl Queue {
                 let now = Instant::now();
                 if host.back_off(wave, delay, now) {
                     let duration = host.until.unwrap().saturating_duration_since(now);
+                    // Retry-After: 0 still limits concurrency, but there is no
+                    // future deadline to persist or expire on the next tick.
+                    if duration.is_zero() {
+                        return saved.remove(&origin).is_some();
+                    }
                     if let Some(until) = SystemTime::now().checked_add(duration) {
                         saved.insert(
                             origin,
