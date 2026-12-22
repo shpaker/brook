@@ -1,4 +1,5 @@
 import hashlib
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -66,6 +67,28 @@ class Versions(unittest.TestCase):
 
 
 class Release(unittest.TestCase):
+    @patch("sys.argv", ["publish.py", "--plan"])
+    @patch("publish.publish")
+    @patch("publish.read_version")
+    @patch("publish.api")
+    def test_only_release_commits_plan_builds(self, api, read_version, publish_release):
+        for title, version, initial, tag in [
+            ("ci: publish releases", "0.2.0", "64", "v0.2.0"),
+            ("ci: update checks", "0.2.0", "12", ""),
+            ("docs: fix spelling", "0.2.0", "12", ""),
+            ("fix: retry downloads", "0.2.1", "12", "v0.2.1"),
+        ]:
+            with self.subTest(title=title), tempfile.TemporaryDirectory() as tmp:
+                output = Path(tmp) / "output"
+                api.return_value = [{"number": 64, "merged_at": "today", "base": {"ref": "main"},
+                                     "merge_commit_sha": "abc", "title": title}]
+                read_version.side_effect = ("0.2.0", version)
+                with patch.dict(os.environ, GITHUB_SHA="abc", GITHUB_OUTPUT=str(output),
+                                INITIAL_PR=initial):
+                    publish.main()
+                self.assertEqual(output.read_text(), f"tag={tag}\n")
+                publish_release.assert_not_called()
+
     def test_changelog(self):
         pr = {"title": "fix: retry downloads",
               "body": "## Why\r\nReason\r\n## Changelog\r\n\r\nRetries.\r\n\r\n## How to test\r\nRun"}

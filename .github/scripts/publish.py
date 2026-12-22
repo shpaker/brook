@@ -1,5 +1,6 @@
 """Publish exactly one verified set of archives for a squash commit on main."""
 
+import argparse
 import hashlib
 import json
 import os
@@ -113,12 +114,18 @@ Use the archive for your platform and check it against `SHA256SUMS`.
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--plan", action="store_true", help="Only report the tag to GitHub Actions")
+    args = parser.parse_args()
     sha = os.environ["GITHUB_SHA"]
     pr, = (pr for pr in api(f"commits/{sha}/pulls")
            if pr["merged_at"] and pr["merge_commit_sha"] == sha and pr["base"]["ref"] == "main")
     tag = release_tag(pr, read_version(f"{sha}^"), read_version(sha),
                       os.environ.get("INITIAL_PR", ""))
-    if tag:
+    if args.plan:
+        with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+            print(f"tag={tag or ''}", file=out)
+    elif tag:
         publish(pr, sha, tag, Path("dist"))
 
 
