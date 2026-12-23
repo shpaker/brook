@@ -6,7 +6,7 @@ use brook::DownloadManager;
 use gpui::prelude::*;
 use gpui::*;
 
-actions!(brook, [Quit, NewDownload, Close, Search]);
+actions!(brook, [Quit, NewDownload, Close, Search, CheckUpdates]);
 
 fn main() {
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--version")) {
@@ -67,6 +67,7 @@ fn main() {
         cx.set_menus([Menu::new("Brook").items([
             MenuItem::action("New Download", NewDownload),
             MenuItem::action("Search Downloads", Search),
+            MenuItem::action("Check for Updates…", CheckUpdates),
             MenuItem::separator(),
             MenuItem::action("Close Window", Close),
             MenuItem::action("Quit Brook", Quit),
