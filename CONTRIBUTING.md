@@ -1,40 +1,48 @@
-# Как внести изменения в Brook
+# Contributing to Brook
 
-Создайте ветку от `main`. Перед отправкой изменений выполните `just fmt` и `just check`. Для изменений чанкования или докачки запустите [проверку на файле размером 1 ГиБ](docs/chunking.md).
+English is the project language for code, comments, documentation, user-facing text, tests, issues, commits and reviews. Keep localized test data where it exercises Unicode handling. Preserve attribution and license text.
 
-Оформляйте коммиты и заголовки PR на английском по Conventional Commits. В названиях веток, коммитах и PR опускайте упоминания инструментов, которые помогали подготовить изменения, включая автоматические подписи.
+Create a topic branch from main. Keep changes focused and use squash merges. Follow [AGENTS.md](AGENTS.md) for architectural boundaries and verification. Run `just fmt` and `just check`. Install nightly rustfmt and the pinned Rust toolchain with Clippy. For changes to chunking or resume, run the [1 GiB recovery test](docs/chunking.md#verification). Run `cargo audit` and `python3 -m unittest discover -s .github/scripts` with Python 3.11+ and OpenSSL 3 for automation changes.
 
-## Описание PR
+For coordinated development in a trusted Codex checkout, invoke `$brook-flow` or request a cross-subsystem change. The coordinator assigns disjoint work, integrates the patch and requests independent review. See the [workflow](.agents/skills/brook-flow/SKILL.md) and [roles](.codex/agents/).
 
-Используйте шесть заголовков второго уровня в указанном порядке. Под каждым напишите один короткий абзац на английском, без списков и чекбоксов.
+## Pull requests
 
-**Summary** — в одном предложении опишите результат для пользователя или разработчика.
+Use the [template](.github/pull_request_template.md) for every pull or merge request. Keep the four level-two headings in order. Write one short English paragraph under each, without lists or checkboxes. Remove instructions and mention only checks actually performed. Omit generation tools, providers and automated attribution from branch names, commits and pull requests.
 
-**What** — назовите основные изменения и их границы.
+Example for a retry change, assuming the stated checks passed:
 
-**Why** — объясните, какую проблему решает изменение.
+```markdown
+## Summary
 
-**Changelog** — кратко укажите, что добавилось, изменилось или исчезло. Отметьте несовместимые изменения.
+Concurrent retries could overload a server. Brook now coordinates retries across downloads from the same origin.
 
-**How to review** — подскажите, с какого файла или коммита начать и что проверить особенно внимательно.
+## Review notes
 
-**How to test** — укажите команду или сценарий проверки и ожидаемый результат.
+Start with the request queue. Check that concurrent refusals count once and waiting requests release capacity.
 
-## Версия и релиз
+## Verification
 
-При открытии или изменении PR в `main` проверка `version` сверяет заголовок и обе версии Brook в `Cargo.toml` и `Cargo.lock`. Пишите заголовок на английском, начинайте описание с глагола в нижнем регистре и опускайте точку в конце. При squash оставьте заголовок PR. Сообщения промежуточных коммитов на версию не влияют.
+The engine tests passed on Linux. A local fixture confirmed that a second origin kept transferring during the wait. Windows and macOS remain untested.
 
-| Пример заголовка | Изменение от `0.2.0` |
+## Changelog
+
+Brook shows a countdown when a server limits downloads and resumes gradually when the wait ends.
+```
+
+The coordinator and reviewer check the problem and result, review entry point and risk, test evidence and standalone release note. The release script extracts Changelog and falls back to the title for missing or empty notes.
+
+## Versioning
+
+Use English Conventional Commits with an imperative lowercase subject and no trailing period. Keep the PR title when squashing. Only the title determines the version change.
+
+| Title | Result from 0.2.0 |
 | --- | --- |
-| `fix(http): retry failed downloads`, `perf: reduce memory usage` | `0.2.1` |
-| `feat: add download queue` | `0.3.0` |
-| `refactor(db)!: remove legacy profiles` | `0.3.0` до 1.0, затем повышение major |
-| `build`, `chore`, `ci`, `docs`, `refactor`, `revert`, `style`, `test` без `!` | Без выпуска |
+| `fix(http): retry interrupted downloads`, `perf: reduce memory usage` | 0.2.1 |
+| `feat: add download queue` | 0.3.0 |
+| `refactor(db)!: remove legacy profiles` | 0.3.0 before 1.0, major increment thereafter |
+| build, chore, ci, docs, refactor, revert, style or test without a breaking change | No release |
 
-Для веток Brook бот сам добавляет коммит версии. Дождитесь его и обновите локальную ветку перед следующей отправкой. Если в `main` вошёл другой PR, сначала обновите ветку и разрешите конфликты. Номер рассчитывается заново от версии в `main`.
+The version check compares Cargo.toml and Cargo.lock with the base commit and PR title. For same-repository branches the version workflow commits the calculated version. Fetch that commit before pushing again. Refresh the branch after other merges. Fork contributors can use cargo-edit's `cargo set-version` or edit the manifest and run `cargo check` to refresh the lockfile. Commit both files.
 
-Для форков бот только проверяет номер. Повысить версию можно командой `cargo set-version` из `cargo-edit`. Если после переименования PR номер нужно уменьшить, укажите версию из сообщения проверки в `Cargo.toml`, выполните `cargo check` для обновления `Cargo.lock` и закоммитьте оба файла.
-
-После успешной проверки squash-коммита CI создаёт тег `vX.Y.Z` и публикует три архива с `SHA256SUMS`. В описание GitHub Release попадает абзац из `## Changelog`, а при его отсутствии — заголовок PR. Пишите этот раздел для пользователей Brook.
-
-Проверки автоматизации запускаются командой `python3 -m unittest discover -s .github/scripts` с Python 3.11 или новее.
+After checks on main pass, eligible squash commits produce a tag and [signed release](docs/architecture.md#releases).
