@@ -1,36 +1,32 @@
-# Архитектура Brook
+# Brook architecture
 
-Один пакет Cargo, две цели. [Приложение](../src/main.rs) создаёт менеджер и окно GPUI. [Библиотека](../src/lib.rs) предоставляет команды, модель загрузки и подписку на снимки. Сборка без `desktop` позволяет проверить движок без графической среды.
+One Cargo package contains a [GPUI desktop application](../src/main.rs) and a [headless engine](../src/lib.rs). Both run locally in one process. Build with `--no-default-features` to test the engine without GPUI.
 
 ```text
-GPUI  ── Command ──► DownloadManager ──► Transfer ──► HTTP и файл
+GPUI  ── Command ──► DownloadManager ──► Transfer ──► HTTP and disk
   ▲                        │                 │
   └── Snapshot ────────────┤◄── Event ───────┘
                            └──► SQLite
 ```
 
-[Окно](../src/ui.rs) хранит выбор, поиск, прокрутку и диалог. [Менеджер](../src/manager.rs) последовательно применяет команды и события, владеет очередью и соединением SQLite. Исполнители работают на Tokio. При сворачивании окна они продолжают передачу в том же процессе.
+The [window](../src/ui.rs) owns selection, search, scrolling and dialogs. The [manager](../src/manager.rs) serializes commands and events and owns the database connection. Tokio workers continue while the window is minimized. The watch channel publishes the newest snapshot. Its Downloads collection preserves indexing and ordered iteration, sharing an immutable base with an index and recent results across progress ticks. Active records overlay that base. Structural changes rebuild the index. Consumers previously relying on an Arc slice should use iter(), len() or indexing.
 
-Правила разбиения и состояния хранятся в [chunks.rs](../src/chunks.rs) и [download.rs](../src/download.rs). Запросы, запись и обработка повторов собраны в [transfer.rs](../src/transfer.rs). Подробности платформы остаются в [desktop.rs](../src/desktop.rs) и [files.rs](../src/files.rs).
+[Chunk arithmetic](../src/chunks.rs) is independent of I/O. [Transfers](../src/transfer.rs) request permits before each HTTP operation, including redirects. [Response validation](../src/http.rs) handles validators, ranges, redirects and Retry-After. The [scheduler](../src/manager/requests.rs) updates origin limits and persists [cooldowns](chunking.md#rate-limits). File ownership and publication belong to [files.rs](../src/files.rs).
 
-[Очередь запросов](../src/manager/requests.rs) выдаёт исполнителю разрешение перед каждым HTTP-запросом, в том числе при перенаправлении. Исполнитель возвращает его при завершении запроса или остановке. [HTTP-клиент](../src/http.rs) разбирает `Retry-After`, менеджер рассчитывает [общую паузу](chunking.md#ограничение-частоты-запросов) и передаёт оставшееся время окну в снимке.
+## Pausing
 
-## Пауза
+The window sends Pause with an ID. The manager signals cancellation, interrupts network waits and drains pending writes. It recomputes confirmed progress, persists Paused and publishes a snapshot. PauseAll waits for every worker and unsaved record. See [recovery](resume.md) and [engine tests](../tests/engine.rs).
 
-1. Окно передаёт `Pause(id)`. Менеджер проверяет статус и запрашивает остановку.
-2. Во время `Pausing` прерываются запросы и таймеры. Начатые записи завершаются, готовые части фиксируются.
-3. Менеджер пересчитывает подтверждённый объём, сохраняет состояние и публикует `Paused`. Окно читает последнее значение через `watch`.
+## Releases
 
-[Интеграционные тесты](../tests/engine.rs) проверяют эту границу через тот же интерфейс. При изменении правил обновляйте пример и соответствующий тест вместе с кодом.
+The [version check](../.github/workflows/version.yml) compares the PR title and both Cargo versions against the base. For repository branches, the [update job](../.github/workflows/update-version.yml) uses code from main and reads the PR's Cargo files without checking out its sources. It verifies the two changed version lines and rechecks the title, branch and revisions before pushing. The brook-version environment restricts BROOK_VERSION_KEY to main. Rotate this deploy key separately from the release key.
 
-## Автоматические выпуски
+[CI](../.github/workflows/ci.yml) tests the engine on three operating systems before merge and checks RustSec advisories weekly and on changes. Dependabot checks for Cargo and GitHub Actions version updates quarterly. After squash merge, release-plan finds the PR by commit and compares its version with the parent. Unchanged versions skip release builds except for BROOK_INITIAL_PR at 0.2.0.
 
-[Проверка PR](../.github/workflows/version.yml) сверяет номер версии с заголовком PR и версией базового коммита. [Задача обновления](../.github/workflows/update-version.yml) запускается из `main` для веток этого репозитория. Она читает только файлы Cargo из дерева PR, применяет `cargo set-version` в отдельном каталоге и проверяет, что изменились только две строки версии. При совпадении номера новый коммит не нужен.
+Each platform packages and verifies its application, including an isolated installation test. The publisher signs the exact SHA256SUMS bytes with Ed25519 using OpenSSL 3. Only the signing step receives BROOK_UPDATE_KEY from the main-only brook-release environment. [Publication](../.github/scripts/publish.py) verifies the signature against the embedded public key, checks the tag and remote digests, then publishes the draft. Retry the same commit to finish an interrupted draft. Published files are never overwritten.
 
-Для отправки коммита используется отдельный ключ развёртывания с записью в Brook. Закрытая часть хранится в секрете `BROOK_VERSION_KEY` окружения `brook-version`, разрешённого только для ветки `main`. Ключ доступен только на этапе отправки. Перед записью задача проверяет состояние PR, заголовок и обе ревизии. Принудительного обновления ветки нет. При замене ключа нужно обновить секрет и отозвать старый ключ в настройках репозитория.
+## Desktop updates
 
-В PR [CI](../.github/workflows/ci.yml) запускает линтеры и тесты на Linux. После слияния в `main` задача `release-plan` находит PR по squash-коммиту и сравнивает версию с родительским коммитом. Если версия не изменилась, CI пропускает сборку и публикацию. Исключение задаёт переменная `BROOK_INITIAL_PR` для первого выпуска `0.2.0`.
+Release builds defer automatic checks while downloads are busy. The [updater](../src/ui/update.rs) queries stable releases over HTTPS independently of user history. It restricts redirects, checks the expected versioned archive name and verifies the signed digest before caching and again before installation. Only known payload paths are extracted into a fresh staging directory next to the installation. The app waits for PauseAll before replacing itself and quitting.
 
-Для релиза CI собирает три архива, распаковывает каждый на соответствующей платформе и проверяет версию командой `--version` без запуска GPUI. Задача публикации получает архивы из того же запуска на `main` и повторно сверяет версию.
-
-[Публикация](../.github/scripts/publish.py) ставит тег на проверенный коммит. После сверки контрольных сумм загруженных файлов черновик становится публичным. При сбое повторите запуск CI для того же коммита. Повторный запуск продолжает работу с черновиком, сохраняет готовый выпуск и останавливается при конфликте тега.
+For planned key rotation, distribute a transition build signed with the current key that trusts the successor before switching signing keys. Clients that miss the transition may require manual installation. A lost or compromised signing key requires a separately authenticated manual recovery release.

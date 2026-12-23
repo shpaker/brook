@@ -1,10 +1,10 @@
-# Чанкование
+# Parallel transfers
 
-[Пробный запрос](../src/http.rs) запрашивает байт 0. Для параллельной загрузки нужны корректный ответ `206`, известная длина, сильный ETag и хотя бы две части. Если источник вернул полное тело с `200`, Brook использует его сразу.
+## Partitioning
 
-## Разбиение
+The [probe](../src/http.rs) requests byte zero. A valid 206 response with a known total, a strong ETag and multiple parts enables parallel downloads. A full 200 response supplies the file directly.
 
-[Plan](../src/chunks.rs) хранит длину файла и размер части. По умолчанию для нового файла действуют формулы
+The default [plan](../src/chunks.rs) rounds the target chunk length up to a power of two and clamps it to 16–128 MiB.
 
 ```text
 size  = clamp(next_power_of_two(ceil(total / 128)), 16 MiB, 128 MiB)
@@ -13,28 +13,26 @@ start = i × size
 end   = min(start + size, total)
 ```
 
-Локальный диапазон `start..end` исключает правую границу. HTTP-запрос заканчивается на `end - 1`. При 100 МиБ получается шесть частей по 16 МиБ и последняя часть на 4 МиБ. Для начатой загрузки размер части берётся из профиля.
+Local ranges exclude the end. HTTP specifies the inclusive end minus one. A 100 MiB file has six 16 MiB chunks and one 4 MiB tail. Resuming retains the saved plan.
 
-## Параллелизм
+## Scheduling
 
-Число запросов файла равно `ceil(log2(ceil(total / 10 MiB)))` с ограничением от 1 до 12 и по числу недостающих частей. [Исполнитель](../src/transfer.rs) берёт номера по возрастанию. [Очередь менеджера](../src/manager/requests.rs) разрешает до 12 одновременных запросов, включая пробы. Во время задержки перед повтором место освобождается.
+The worker count is the ceiling of log2 of the size in 10 MiB units rounded up, clamped to 1–12 and limited by remaining chunks. A 1 GiB file has 64 parts and up to seven concurrent requests. Each failed range starts over at its original offset, for at most ten attempts. The progress counter removes the unconfirmed bytes.
 
-Для 1 ГиБ получается 64 части по 16 МиБ и до семи запросов. При обрыве или преждевременном конце ответа Brook повторяет только незавершённый диапазон с его исходного смещения. На один диапазон даётся до десяти попыток. Байты неудачной попытки вычитаются из прогресса. Меньшие части снижают объём повторной передачи и увеличивают число запросов и синхронизаций диска.
+The [queue](../src/manager/requests.rs) grants at most twelve live requests across probes, redirects and transfers. A single file may hold eleven, leaving room for another file. Eligible requests with fewer held permits go first, with FIFO tie breaking. Blocked origins and retry delays consume no permits.
 
-## Ограничение частоты запросов
+## Rate limits
 
-При HTTP 429 менеджер приостанавливает новые запросы к тому же серверу (схема, имя узла и порт). Начатые запросы могут завершиться. Отказы от одновременно отправленных запросов считаются одной попыткой для каждого затронутого файла. Из нескольких сроков ожидания действует самый поздний.
+On HTTP 429 the manager blocks new requests sharing the same scheme, host and port. Active requests can finish. Concurrent refusals in one wave count once per affected file. Brook keeps the latest deadline. Retry-After accepts seconds or an HTTP date. Without a usable value, waits increase from 30 through 60, 120 and 240 to 300 seconds.
 
-Brook принимает `Retry-After` в секундах или в виде HTTP-даты без ограничения длительности. Если заголовок отсутствует или некорректен, задержка растёт по шагам 30, 60, 120, 240 и далее по 300 секунд. После паузы сервер получает один запрос за раз. Каждая подтверждённая часть увеличивает предел на один до обычного лимита и сбрасывает задержку. Успешная проба сама по себе предел не меняет.
+One request is allowed after the deadline. Each confirmed range increases concurrency toward the normal limit and clears that file's refusal counter. After ten consecutive refusals without progress the affected file becomes Interrupted. Resuming clears its counter and honors any remaining origin cooldown.
 
-У каждого файла свой счётчик отказов 429, отдельный от повторов при обрыве связи. Ожидание из-за чужого отказа попытку не расходует. После десяти отказов без подтверждённой части менеджер прерывает загрузку этого файла. Ручное продолжение сбрасывает счётчик и соблюдает оставшийся срок ожидания.
+## Verification
 
-## Проверка
-
-Проверку докачки на полном файле размером 1 ГиБ можно запустить отдельно.
+Run the byte-for-byte recovery test with a disposable 1 GiB file.
 
 ```sh
 cargo test --locked --no-default-features --test profile resume_sparse_gib -- --ignored
 ```
 
-Границы проверяет тест `exact_partition`. [Параллельная загрузка с паузой](../tests/engine.rs) проверяет неполный хвост и итоговые байты.
+The exact_partition test checks boundaries. [Engine tests](../tests/engine.rs) cover pausing, a short final chunk, retry accounting and rate limiting. See the [audit](audit.md) for measurements.

@@ -1,53 +1,57 @@
 # Brook
 
-Brook — локальный менеджер загрузок для macOS, Windows и Linux. В компактном окне видны очередь, скорость, оставшееся время и до пяти последних результатов. **Show all downloads** открывает историю с поиском по имени файла и домену.
+Brook is a desktop download manager for macOS, Windows and Linux. Its compact window shows the queue, speed, time remaining and five recent results. **Show all downloads** opens a searchable history.
 
-<img src="docs/brook.png" alt="Окно Brook с активной загрузкой архива, приостановленным образом диска и тремя недавними файлами" width="510">
+<img src="docs/brook.png" alt="Brook showing an active archive download, a paused disk image and three recent files" width="510">
 
-## Как пользоваться
+## Getting started
 
-Нажмите **+**, вставьте HTTP(S)-ссылку, проверьте папку и нажмите **Download**. Brook предлагает ссылку из буфера обмена, если она подходит. **Set as default** запоминает папку.
+Choose the archive for your platform from [GitHub Releases](https://github.com/shpaker/brook/releases). Archive names include the version number.
 
-Brook скачивает большие файлы по частям, если источник поддерживает диапазоны и подтверждает версию файла. При паузе сохраняются полностью полученные части, поэтому счётчик может уменьшиться. Нажмите **Resume**, чтобы продолжить после обрыва или перезапуска приложения.
-
-Если сервер отклонил проверку версии до сохранения первой части, Brook автоматически скачает файл целиком. Если уже есть сохранённые части и версия изменилась, Brook предложит начать заново. Полученные данные сохраняются до вашего подтверждения. Подтверждение также потребуется после обрыва загрузки одним потоком, если Brook уже получил часть файла.
-
-- Щёлкните готовый документ, чтобы открыть его. Для программ и неизвестных форматов Brook покажет файл в папке.
-- В меню **⋯** доступны подробности, копирование ссылки и отмена загрузки или удаление записи. Готовый файл остаётся на диске.
-- При закрытии окна с активной очередью выберите **Keep downloading** для сворачивания или **Pause all and quit** для выхода. Для продолжения после выхода нажмите **Resume**.
-
-| Действие | macOS | Windows и Linux |
+| Platform | Archive suffix | Installation |
 | --- | --- | --- |
-| Добавить | ⌘N | Ctrl+N |
-| Поиск в истории | ⌘F | Ctrl+F |
-| Копировать ссылку | ⌘C | Ctrl+C |
-| Подробности | ⌘I | Ctrl+I |
+| macOS 15 or later, Apple silicon | `macos-arm64.zip` | Extract Brook.app and move it to Applications. |
+| Windows x64 | `windows-x64.zip` | Extract the archive and run brook.exe. |
+| Linux x64 | `linux-x64.tar.gz` | Extract with `tar -xzf` and run `./brook`. |
 
-Стрелки выбирают строку. Пробел переключает паузу, Enter повторяет клик, Shift+F10 открывает меню, Esc возвращает назад.
+The macOS bundle has an ad hoc signature and no Developer ID notarization. Windows builds lack Authenticode signatures. Gatekeeper or SmartScreen may warn or block launch. Linux builds target Ubuntu 24.04 with X11 or Wayland, XCB, xkbcommon, Fontconfig, ALSA and a compatible graphics driver. Use `ldd ./brook` to check shared libraries.
 
-## Если сервер ограничил загрузку
+## Downloads
 
-При ответе HTTP 429 Brook показывает **Rate limited** и время до повтора. Все загрузки с этого сервера ждут вместе, а остальные продолжаются. Brook соблюдает срок из `Retry-After` даже после перезапуска. Если сервер не указал срок, первая пауза длится 30 секунд, последующие постепенно растут до пяти минут.
+Press **+**, enter an HTTP or HTTPS link, check the folder and choose **Download**. Brook suggests a suitable clipboard link. **Set as default** remembers the folder. Brook blocks redirects from HTTPS to HTTP.
 
-После паузы Brook начинает с одного запроса и постепенно возвращает обычную скорость. Если файл получил десять отказов подряд без сохранения новой части, Brook оставит его в очереди со статусом **Interrupted**. Нажмите **Resume**, чтобы продолжить с сохранённого места. Действующая пауза сервера при этом сохранится.
+When a server supports ranges and a strong version validator, Brook downloads parts in parallel. Pausing discards unconfirmed bytes from the progress counter. **Resume** continues from verified parts after a pause or restart. If a server rejects the first range before any progress was saved, Brook can switch to one stream. If the source changed after a checkpoint or a single stream was interrupted, Brook asks before starting over.
 
-## Готовые сборки
+Click a completed document to open it. Programs and unknown formats are revealed in their folder. Use **⋯** for details, copying a link, cancellation or removing a history entry. Removing a completed entry keeps the file. Links can contain credentials. Brook retains links locally for resuming and copying.
 
-На [странице релизов](https://github.com/shpaker/brook/releases) выберите архив для своей системы. В имени файла указана версия. В `SHA256SUMS` опубликованы контрольные суммы всех трёх архивов.
+When closing an active queue, **Keep downloading** minimizes the window. **Pause all and quit** saves progress and exits. Resume manually after reopening.
 
-| Система | Архив | Как запустить |
+| Action | macOS | Windows and Linux |
 | --- | --- | --- |
-| macOS 15 и новее, Apple Silicon | `macos-arm64.zip` | Распакуйте и перенесите `Brook.app` в Applications. |
-| Windows x64 | `windows-x64.zip` | Распакуйте архив и запустите `brook.exe`. |
-| Linux x64 | `linux-x64.tar.gz` | Распакуйте архив через `tar -xzf` и выполните `./brook`. |
+| Add download | ⌘N | Ctrl+N |
+| Search history | ⌘F | Ctrl+F |
+| Copy link | ⌘C | Ctrl+C |
+| Details | ⌘I | Ctrl+I |
 
-У сборки macOS локальная подпись без Developer ID и нотариализации. Сборка Windows не подписана. Gatekeeper и SmartScreen могут предупредить о неизвестном издателе или заблокировать запуск.
+Use the arrow keys to select, Space to pause or resume, Enter to activate, Shift+F10 to open the menu and Esc to go back.
 
-Сборка Linux проверяется на Ubuntu 24.04. Нужны графическая сессия X11 или Wayland, системные библиотеки XCB, xkbcommon, Fontconfig и ALSA, а также совместимый графический драйвер. Проверить доступность динамических библиотек можно командой `ldd ./brook`.
+### Rate limits
 
-## Сборка и запуск
+On HTTP 429 Brook shows **Rate limited** with a countdown. Downloads from that origin wait together. Brook preserves Retry-After deadlines across restarts. Without a usable deadline, the delay starts at 30 seconds and doubles up to five minutes. Requests resume one at a time and concurrency increases after confirmed progress. After ten consecutive refusals without progress, use **Resume** on the interrupted download.
 
-Нужны Rust 1.100 и системные инструменты сборки. Версия закреплена в `rust-toolchain.toml`. На macOS достаточно Command Line Tools. Для Windows нужны инструменты MSVC и Windows SDK. Список пакетов Linux находится в [CI](.github/workflows/ci.yml).
+### Updates
+
+Install the first version with update support manually. Release builds check GitHub for newer stable versions and download updates in the background. Open **Brook updates** to check manually or disable automatic checks. Choose **Later**, **Update and quit** or **Pause all and update**. Reopen Brook manually. Installation requires a writable application directory.
+
+Brook verifies the Ed25519 signature on SHA256SUMS and checks the archive digest before installation. To verify a signed release manually, use a trusted copy of [update.pub](assets/update.pub) with OpenSSL 3 and compare your archive's SHA-256 with the corresponding line.
+
+```sh
+openssl pkeyutl -verify -pubin -inkey update.pub -rawin -in SHA256SUMS -sigfile SHA256SUMS.sig
+```
+
+## Building
+
+Use Rust 1.100 with rustup. Install Command Line Tools on macOS, MSVC and Windows SDK on Windows or the [CI packages](.github/workflows/ci.yml) on Linux.
 
 ```sh
 cargo run --locked
@@ -56,16 +60,8 @@ target/release/brook --version
 cargo test --locked --no-default-features
 ```
 
-При первом запуске с поддерживаемым профилем v1 Brook сохранит резервную копию базы рядом с `brook.db` и перенесёт очередь и историю. Остановленные загрузки можно продолжить вручную.
+On macOS, `just app` builds a locally signed `target/release/Brook.app`. Run `just check` for formatting, Clippy and tests. Set `BROOK_APP_DIR` to isolate a test profile. Only one instance can own each profile. Brook backs up supported v1 profiles before importing them.
 
-На macOS команда `just app` собирает `target/release/Brook.app` с локальной подписью для запуска из Finder.
+Read the [architecture](docs/architecture.md), [chunking rules](docs/chunking.md), [recovery model](docs/resume.md), [audit](docs/audit.md) and [contribution guide](CONTRIBUTING.md).
 
-Команда `just check` запускает проверки с Clippy и nightly rustfmt. Для отдельного тестового профиля задайте переменную окружения `BROOK_APP_DIR`. Одновременно открыть один профиль может только один экземпляр Brook.
-
-## Техническая документация
-
-- [Архитектура и граница интерфейса](docs/architecture.md)
-- [Чанкование и параллельные запросы](docs/chunking.md)
-- [Хранение прогресса и докачка](docs/resume.md)
-
-Иконки [Lucide](https://lucide.dev/) поставляются с [лицензией](assets/LICENSE). Поле ввода адаптировано из [примера GPUI](https://docs.rs/crate/gpui/0.3.0/source/examples/input.rs) под [Apache 2.0](assets/GPUI-LICENSE).
+[Lucide](https://lucide.dev/) icons use the [bundled license](assets/LICENSE). The text input derives from the [GPUI example](https://docs.rs/crate/gpui/0.3.0/source/examples/input.rs) under [Apache 2.0](assets/GPUI-LICENSE).
