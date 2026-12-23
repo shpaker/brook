@@ -11,6 +11,8 @@ import subprocess
 from package import SUFFIXES
 from version import check, read_version
 
+UPDATE_KEY = Path(__file__).resolve().parents[2] / "assets" / "update.pub"
+
 
 def api(path, *args):
     response = subprocess.check_output(
@@ -21,6 +23,7 @@ def api(path, *args):
 
 def changelog(pr):
     body = (pr["body"] or "").replace("\r\n", "\n")
+    body = re.sub(r"<!--.*?(?:-->|\Z)", "", body, flags=re.S)
     section = re.search(r"^## Changelog[ \t]*$\n(.*?)(?=^#{1,2} |\Z)", body, re.M | re.S)
     notes = section and section[1].strip()
     return notes or pr["title"]
@@ -37,20 +40,38 @@ def release_tag(pr, base, version, initial_pr):
     return f"v{version}"
 
 
-def checksums(directory, version):
+def checksums(directory, version, *, signing=False):
     expected = {f"Brook-{version}-{suffix}" for suffix in SUFFIXES.values()}
-    if {p.name for p in directory.iterdir()} != expected:
-        raise ValueError(f"Expected exactly {sorted(expected)}")
+    assets = expected if signing else expected | {"SHA256SUMS", "SHA256SUMS.sig"}
+    if {p.name for p in directory.iterdir()} != assets:
+        raise ValueError(f"Expected exactly {sorted(assets)}")
     hashes = {}
-    for name in sorted(expected):
+    for name in sorted(assets):
         path = directory / name
         if not path.is_file() or path.is_symlink() or not path.stat().st_size:
             raise ValueError(f"Invalid asset: {name}")
         with path.open("rb") as file:
             hashes[name] = hashlib.file_digest(file, "sha256").hexdigest()
-    data = "".join(f"{digest}  {name}\n" for name, digest in hashes.items()).encode()
-    (directory / "SHA256SUMS").write_bytes(data)
-    hashes["SHA256SUMS"] = hashlib.sha256(data).hexdigest()
+    data = "".join(f"{hashes[name]}  {name}\n" for name in sorted(expected)).encode()
+    manifest = directory / "SHA256SUMS"
+    signature = directory / "SHA256SUMS.sig"
+    if signing:
+        key = os.environ.pop("BROOK_UPDATE_KEY", "")
+        if not key:
+            raise ValueError("Missing update signing key")
+        manifest.write_bytes(data)
+        # OpenSSL reads the PEM from stdin. Never write it to the runner filesystem.
+        signed = subprocess.check_output(
+            ["openssl", "pkeyutl", "-sign", "-rawin", "-inkey", "/dev/stdin", "-in", manifest],
+            input=key.encode(),
+        )
+        signature.write_bytes(signed)
+    if manifest.read_bytes() != data or signature.stat().st_size != 64:
+        raise ValueError("Invalid signed release manifest")
+    subprocess.run(
+        ["openssl", "pkeyutl", "-verify", "-rawin", "-pubin", "-inkey", UPDATE_KEY,
+         "-sigfile", signature, "-in", manifest], check=True, capture_output=True,
+    )
     return hashes
 
 
@@ -90,7 +111,7 @@ def publish(pr, sha, tag, directory):
 
 ## Downloads
 
-Use the archive for your platform and check it against `SHA256SUMS`.
+Verify `SHA256SUMS.sig` using Brook's update key before checking your archive against `SHA256SUMS`.
 
 - macOS 15+ (Apple silicon): locally signed, without Developer ID or notarization. Gatekeeper may block launch.
 - Windows x64: unsigned. SmartScreen may warn or block launch.
@@ -115,8 +136,15 @@ Use the archive for your platform and check it against `SHA256SUMS`.
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--plan", action="store_true", help="Only report the tag to GitHub Actions")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--plan", action="store_true", help="Only report the tag to GitHub Actions")
+    mode.add_argument("--sign", metavar="TAG", help="Sign the verified release archives")
     args = parser.parse_args()
+    if args.sign:
+        if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", args.sign):
+            raise ValueError("Invalid release tag")
+        checksums(Path("dist"), args.sign[1:], signing=True)
+        return
     sha = os.environ["GITHUB_SHA"]
     pr, = (pr for pr in api(f"commits/{sha}/pulls")
            if pr["merged_at"] and pr["merge_commit_sha"] == sha and pr["base"]["ref"] == "main")

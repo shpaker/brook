@@ -1,6 +1,7 @@
 import hashlib
 import os
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -93,8 +94,41 @@ class Release(unittest.TestCase):
         pr = {"title": "fix: retry downloads",
               "body": "## Why\r\nReason\r\n## Changelog\r\n\r\nRetries.\r\n\r\n## How to test\r\nRun"}
         self.assertEqual(publish.changelog(pr), "Retries.")
-        for body in (None, "no section", "## Changelog\n\n## How to test\nRun"):
+        body = "## Verification\nTests ran.\n## Changelog\n<!-- Explain the change -->\nRetries."
+        self.assertEqual(publish.changelog(dict(pr, body=body)), "Retries.")
+        for body in (None, "no section", "## Changelog\n\n## How to test\nRun",
+                     "## Changelog\n<!-- A placeholder\nfor release notes -->"):
             self.assertEqual(publish.changelog(dict(pr, body=body)), pr["title"])
+
+    def sign(self, directory):
+        private = subprocess.check_output(["openssl", "genpkey", "-algorithm", "ED25519"])
+        public = directory.parent / "test.pub"
+        subprocess.run(["openssl", "pkey", "-pubout", "-out", public], input=private, check=True)
+        self.enterContext(patch("publish.UPDATE_KEY", public))
+        with patch.dict(os.environ, BROOK_UPDATE_KEY=private.decode()):
+            publish.checksums(directory, "0.2.0", signing=True)
+
+    def test_signed_manifest_detects_tampering(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp) / "dist"
+            directory.mkdir()
+            for suffix in publish.SUFFIXES.values():
+                asset = directory / f"Brook-0.2.0-{suffix}"
+                asset.write_bytes(b"archive")
+            with patch.dict(os.environ, BROOK_UPDATE_KEY=""), self.assertRaises(ValueError):
+                publish.checksums(directory, "0.2.0", signing=True)
+            self.sign(directory)
+            hashes = publish.checksums(directory, "0.2.0")
+            self.assertEqual(len(hashes), 5)
+            signature = directory / "SHA256SUMS.sig"
+            self.assertEqual(hashes[signature.name], hashlib.sha256(signature.read_bytes()).hexdigest())
+            asset.write_bytes(b"altered")
+            with self.assertRaises(ValueError):
+                publish.checksums(directory, "0.2.0")
+            asset.write_bytes(b"archive")
+            signature.write_bytes(bytes(64))
+            with self.assertRaises(subprocess.CalledProcessError):
+                publish.checksums(directory, "0.2.0")
 
     @patch("publish.api")
     def test_never_move_tags(self, api):
@@ -107,12 +141,17 @@ class Release(unittest.TestCase):
     @patch("publish.api")
     def test_incomplete_upload_is_not_published(self, api):
         with tempfile.TemporaryDirectory() as tmp:
-            directory = Path(tmp)
+            directory = Path(tmp) / "dist"
+            directory.mkdir()
             with self.assertRaises(ValueError):
                 publish.publish({}, "abc", "v0.2.0", directory)
             api.assert_not_called()
             for suffix in publish.SUFFIXES.values():
                 (directory / f"Brook-0.2.0-{suffix}").write_bytes(b"archive")
+            with self.assertRaises(ValueError):
+                publish.publish({}, "abc", "v0.2.0", directory)
+            api.assert_not_called()
+            self.sign(directory)
             api.side_effect = [[], {}, [[]], {"id": 42}, {"assets": []}]
             with patch("publish.subprocess.run"), self.assertRaises(ValueError):
                 publish.publish({"number": 1, "body": None, "title": "ci: ship", "html_url": "url"},

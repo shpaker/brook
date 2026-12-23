@@ -11,7 +11,9 @@ required-features = ["desktop"]
 
 [features]
 default = ["desktop"]
-desktop = ["dep:gpui", "dep:gpui_platform", "dep:chrono", "dep:unicode-segmentation"]
+desktop = ["dep:gpui", "dep:gpui_platform", "dep:chrono", "dep:unicode-segmentation",
+           "dep:ed25519-dalek", "dep:semver", "dep:sha2", "dep:tempfile",
+           "dep:tar", "dep:flate2", "dep:zip"]
 
 [dependencies]
 anyhow = "1"
@@ -19,7 +21,7 @@ directories = "6"
 futures-util = "0.3"
 httpdate = "1"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream"] }
-rusqlite = { version = "0.39", features = ["bundled", "backup"] }
+rusqlite = { version = "0.41", features = ["bundled", "backup"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"
@@ -33,6 +35,25 @@ gpui = { version = "0.3.0", optional = true }
 gpui_platform = { version = "0.3.0", features = ["runtime_shaders", "font-kit", "wayland", "x11"], optional = true }
 chrono = { version = "0.4", optional = true }
 unicode-segmentation = { version = "1", optional = true }
+
+ed25519-dalek = { version = "3", features = ["pem"], optional = true }
+sha2 = { version = "0.11", optional = true }
+semver = { version = "1", optional = true }
+tempfile = { version = "3", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", features = ["fs"] }
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_Foundation"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+tar = { version = "0.4.45", optional = true }
+flate2 = { version = "1", optional = true }
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+zip = { version = "9.0.5", default-features = false, features = ["deflate-flate2-zlib-rs"], optional = true }
 
 [dev-dependencies]
 tempfile = "3"
