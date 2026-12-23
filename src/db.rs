@@ -187,10 +187,10 @@ impl Db {
                 job.view.error = Some(e.to_string());
                 continue;
             }
-            if files::recover_published(job).unwrap_or(false) {
-                let part = job.partial.take().unwrap();
-                job.view.set_status(crate::Status::Completed);
-                db.replace(job, Some(&part))?;
+            if files::recover_published(job).unwrap_or(false)
+                && let Err(e) = db.complete(job)
+            {
+                job.view.error = Some(e.to_string());
             }
         }
         db.retry_cleanup(&jobs)?;
@@ -254,6 +254,19 @@ impl Db {
         tx.commit()?;
         Ok(())
     }
+    pub fn complete(&self, job: &mut Job) -> Result<PartialFile> {
+        let part = job.partial.take().context("Missing partial file")?;
+        job.view.set_status(crate::Status::Completed);
+        if let Err(e) = self.replace(job, Some(&part)) {
+            job.partial = Some(part);
+            job.view.set_status(crate::Status::Failed);
+            job.view.unsaved = true;
+            return Err(e);
+        }
+        job.view.unsaved = false;
+        Ok(part)
+    }
+
     pub fn remove(&self, job: &Job) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
         tx.execute(

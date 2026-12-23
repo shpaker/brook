@@ -16,6 +16,12 @@ Baseline: `9d57161` (0.2.0). Local validation used Apple silicon, disposable pro
 | Scheduling | Reproduced a blocked small request after twelve stalled permits in the baseline using late_small_download_can_start_while_ranges_are_stalled. Indefinite starvation with completing requests was not established. | The [queue](../src/manager/requests.rs) prefers fewer held permits, breaks ties in arrival order and reserves the final slot for a different file. Existing origin limits still apply. |
 | Dependencies | RustSec initially reported vulnerabilities. Updated direct and transitive dependencies. Removed the unused protocol lint job. | cargo-audit 0.23.0 reported zero vulnerabilities and seven unmaintained packages including chrono, paste, ttf-parser, unsafe-libyaml, zbus_names, zvariant and zvariant_derive. No advisories were suppressed. |
 
+## Pre-merge review
+
+A rejected SQLite transaction after publication could force a restart even when the final file was intact. Retry now verifies that file offline and commits completion again. Regression tests inject SQLite failures after a move or copy and reopen the profile.
+
+The macOS installer now refuses to replace bundles containing unexpected files. Windows backup cleanup requires the identities of both the previous and newly installed executable. Release retries compare the uploaded digests, including the signature, before accepting an existing release.
+
 ## Measurements
 
 Run the optional benchmarks serially on a quiet machine.

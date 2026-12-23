@@ -252,7 +252,7 @@ pub(super) fn check() -> Result<Option<Package>> {
 pub(super) fn installation() -> Result<file_id::FileId> {
     let exe = std::env::current_exe()?.canonicalize()?;
     #[cfg(windows)]
-    let _ = cleanup_windows(&exe);
+    let _ = cleanup_windows(&exe, &profile()?.join("update-backup"));
     Ok(file_id::get_file_id(exe)?)
 }
 
@@ -298,13 +298,16 @@ pub(super) fn install(mut package: Package, expected: Option<file_id::FileId>) -
             .file_name()
             .and_then(|n| n.to_str())
             .context("Invalid update folder")?;
-        serde_json::to_writer(&mut state, &(name, expected.unwrap()))?;
+        serde_json::to_writer(
+            &mut state,
+            &(name, expected.unwrap(), file_id::get_file_id(&next)?),
+        )?;
         state.as_file().sync_all()?;
         state.persist_noclobber(&marker)?;
         if let Err(e) = replace(&next, target) {
-            if stage.path().join("previous.exe").exists() {
+            if e.is::<Restore>() {
                 // Both installation and rollback failed. Preserve the only backup.
-                return Err(Restore(stage.keep().join("previous.exe")).into());
+                let _ = stage.keep();
             } else {
                 let _ = fs::remove_file(marker);
             }
@@ -448,6 +451,36 @@ fn replace(next: &Path, current: &Path) -> Result<()> {
         RenameFlags,
         renameat_with,
     };
+    // After exchange TempDir will remove the old bundle recursively. Avoid
+    // discarding unrelated data stored there, including unfinished downloads.
+    fn check_contents(current: &Path, next: &Path) -> Result<()> {
+        for entry in fs::read_dir(current)? {
+            let entry = entry?;
+            let ty = entry.file_type()?;
+            // Finder metadata and AppleDouble sidecars accompany normal bundles.
+            let name = entry.file_name();
+            if ty.is_file()
+                && (name == ".DS_Store"
+                    || name
+                        .to_str()
+                        .and_then(|n| n.strip_prefix("._"))
+                        .is_some_and(|n| !matches!(n, "" | "." | "..") && next.join(n).exists()))
+            {
+                continue;
+            }
+            let other = next.join(name);
+            let replacement = other.symlink_metadata()?.file_type();
+            ensure!(
+                ty == replacement && (ty.is_file() || ty.is_dir()),
+                "Unexpected bundle contents"
+            );
+            if ty.is_dir() {
+                check_contents(&entry.path(), &other)?;
+            }
+        }
+        Ok(())
+    }
+    check_contents(current, next)?;
     renameat_with(CWD, next, CWD, current, RenameFlags::EXCHANGE)?;
     Ok(())
 }
@@ -460,10 +493,15 @@ fn replace(next: &Path, current: &Path) -> Result<()> {
 
 // Only the next launch can remove a previous running image. Never scan for
 // similarly named files or accept an arbitrary path from the cleanup marker.
-#[cfg(windows)]
-fn cleanup_windows(exe: &Path) -> Result<()> {
-    let marker = profile()?.join("update-backup");
-    let (name, id): (String, file_id::FileId) = serde_json::from_slice(&fs::read(&marker)?)?;
+#[cfg(any(windows, test))]
+fn cleanup_windows(exe: &Path, marker: &Path) -> Result<()> {
+    let (name, id, installed): (String, file_id::FileId, file_id::FileId) =
+        serde_json::from_slice(&fs::read(marker)?)?;
+    let current = file_id::get_file_id(exe)?;
+    ensure!(
+        (current == installed || current == id) && id != installed,
+        "Unexpected installation"
+    );
     let suffix = name
         .strip_prefix(".brook-update-")
         .context("Bad update path")?;
@@ -471,17 +509,23 @@ fn cleanup_windows(exe: &Path) -> Result<()> {
         !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_alphanumeric()),
         "Bad update path"
     );
-    let dir = target(exe)?.parent().context("Missing parent")?.join(name);
+    let dir = exe.parent().context("Missing parent")?.join(name);
     let old = dir.join("previous.exe");
-    if old.try_exists()? {
+    let (obsolete, expected) = if current == id {
+        // Interrupted before the first move, or immediately after rollback.
+        ensure!(!old.try_exists()?, "Unexpected backup");
+        (dir.join("brook.exe"), installed)
+    } else {
+        (old, id)
+    };
+    if obsolete.try_exists()? {
         ensure!(
             dir.symlink_metadata()?.is_dir()
-                && old.symlink_metadata()?.is_file()
-                && file_id::get_file_id(&old)? == id
-                && file_id::get_file_id(exe)? != id,
-            "Unrecognized backup"
+                && obsolete.symlink_metadata()?.is_file()
+                && file_id::get_file_id(&obsolete)? == expected,
+            "Unrecognized update file"
         );
-        fs::remove_file(old)?;
+        fs::remove_file(obsolete)?;
     }
     let _ = fs::remove_dir(dir);
     fs::remove_file(marker)?;
@@ -506,7 +550,7 @@ fn replace(next: &Path, current: &Path) -> Result<()> {
         Ok(())
     };
     if let Err(e) = move_new(next) {
-        move_new(&old).context("Restore previous.exe from the update folder")?;
+        move_new(&old).context(Restore(old))?;
         return Err(e);
     }
     Ok(())
@@ -579,6 +623,73 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_before_backup_allows_another_update() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let name = ".brook-update-abcd";
+        let dir = root.path().join(name);
+        fs::create_dir(&dir)?;
+        let marker = root.path().join("marker");
+        let staged = dir.join("brook.exe");
+        let target = root.path().join("brook.exe");
+        fs::write(&staged, b"new")?;
+        fs::write(&target, b"old")?;
+        let ids = (
+            name,
+            file_id::get_file_id(&target)?,
+            file_id::get_file_id(&staged)?,
+        );
+        fs::write(&marker, serde_json::to_vec(&ids)?)?;
+        cleanup_windows(&target, &marker)?;
+        assert!(!marker.exists() && !staged.exists());
+        assert_eq!(fs::read(target)?, b"old");
+        Ok(())
+    }
+
+    #[test]
+    fn unrelated_installation_cannot_collect_rollback_backup() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let name = ".brook-update-abcd";
+        let dir = root.path().join(name);
+        fs::create_dir(&dir)?;
+        let marker = root.path().join("marker");
+        let backup = dir.join("previous.exe");
+        let staged = dir.join("brook.exe");
+        let target = root.path().join("brook.exe");
+        fs::write(&backup, b"old")?;
+        fs::write(&staged, b"new")?;
+        fs::write(&target, b"unrelated")?;
+        let ids = (
+            name,
+            file_id::get_file_id(&backup)?,
+            file_id::get_file_id(&staged)?,
+        );
+        fs::write(&marker, serde_json::to_vec(&ids)?)?;
+        let _ = cleanup_windows(&target, &marker);
+        assert!(backup.exists() && marker.exists());
+        fs::remove_file(&target)?;
+        fs::rename(staged, &target)?;
+        cleanup_windows(&target, &marker)?;
+        assert!(!backup.exists() && !marker.exists());
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn bundle_update_preserves_unknown_files() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let stage = tempfile::tempdir_in(root.path())?;
+        let current = root.path().join("Brook.app");
+        let next = stage.path().join("Brook.app");
+        fs::create_dir(&current)?;
+        fs::create_dir(&next)?;
+        fs::write(current.join("personal"), b"keep")?;
+        let _ = replace(&next, &current);
+        drop(stage);
+        assert_eq!(fs::read(current.join("personal"))?, b"keep");
+        Ok(())
+    }
+
+    #[test]
     fn replacement_failure_preserves_previous() {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("current");
@@ -610,7 +721,14 @@ mod tests {
         }
         replace(&next, &target)?;
         #[cfg(target_os = "macos")]
-        let target = target.join("Contents/MacOS/brook");
+        let target = {
+            fs::write(target.join(".DS_Store"), b"Finder")?;
+            fs::write(target.join("Contents/MacOS/._brook"), b"AppleDouble")?;
+            let update = tempfile::tempdir_in(root.path())?;
+            let second = unpack(&bytes, update.path(), &Version::parse(CURRENT)?)?;
+            replace(&second, &target)?;
+            target.join("Contents/MacOS/brook")
+        };
         let result = std::process::Command::new(target)
             .arg("--version")
             .env("BROOK_APP_DIR", root.path().join("profile"))

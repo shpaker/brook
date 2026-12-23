@@ -306,3 +306,122 @@ async fn unknown_lengths_publish_only_received_bytes() {
         server.join().unwrap();
     }
 }
+
+#[test]
+fn retry_child() {
+    let Some(profile) = std::env::var_os("BROOK_TEST_ROOT") else {
+        return;
+    };
+    let root = PathBuf::from(profile);
+    let manager = DownloadManager::open_in(&root).unwrap();
+    let db = Connection::open(root.join("brook.db")).unwrap();
+    let reject = std::env::var("BROOK_REJECT").unwrap();
+    db.execute_batch(&format!("CREATE TRIGGER reject_state BEFORE UPDATE ON downloads WHEN {reject} BEGIN SELECT RAISE(FAIL,'disk full'); END;")).unwrap();
+    manager
+        .send(Command::Add {
+            url: std::env::var("BROOK_TEST_URL").unwrap(),
+            folder: root.join("downloads"),
+            set_default: false,
+        })
+        .unwrap();
+    let mut retry = false;
+    for _ in 0..400 {
+        std::thread::sleep(Duration::from_millis(25));
+        let state = manager.updates.borrow();
+        let Some(item) = state.downloads.iter().next() else {
+            continue;
+        };
+        if !retry && item.status == Status::Failed {
+            assert_eq!(fs::read(item.path()).unwrap(), b"expected");
+            db.execute_batch("DROP TRIGGER reject_state").unwrap();
+            retry = true;
+            manager.send(Command::Retry(item.id)).unwrap();
+        } else if retry && item.status == Status::Completed {
+            assert_eq!(item.name, "data");
+            assert!(!item.unsaved);
+            assert_eq!(fs::read(item.path()).unwrap(), b"expected");
+            assert_eq!(fs::read_dir(root.join("downloads")).unwrap().count(), 1);
+            return;
+        } else if retry && item.needs_restart {
+            panic!("Retry discarded the published file: {item:?}");
+        }
+    }
+    panic!("Retry did not finish: {:?}", manager.updates.borrow());
+}
+
+#[tokio::test]
+async fn retry_publication_after_database_failure() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes("expected"))
+        .mount(&server)
+        .await;
+    for (mode, reject) in [
+        (
+            "BROOK_TEST_MOVE",
+            "json_extract(NEW.data,'$.view.status')='Completed'",
+        ),
+        (
+            "BROOK_TEST_COPY",
+            "json_extract(NEW.data,'$.view.status')='Completed'",
+        ),
+        (
+            "BROOK_TEST_COPY",
+            "json_extract(NEW.data,'$.partial.copy_id[1]')=1",
+        ),
+    ] {
+        let root = profile();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .args(["--exact", "db::crash::retry_child", "--nocapture"])
+            .env("BROOK_TEST_ROOT", root.path())
+            .env("BROOK_TEST_URL", format!("{}/data", server.uri()))
+            .env(mode, "1")
+            .env("BROOK_REJECT", reject);
+        assert!(
+            tokio::task::spawn_blocking(move || child.status())
+                .await
+                .unwrap()
+                .unwrap()
+                .success()
+        );
+    }
+    assert_eq!(server.received_requests().await.unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn failed_completion_on_reopen_keeps_the_profile_accessible() {
+    let root = profile();
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes("expected"))
+        .mount(&server)
+        .await;
+    terminate(
+        root.path(),
+        &format!("{}/data", server.uri()),
+        "published",
+        true,
+    )
+    .await;
+    let db = Connection::open(root.path().join("brook.db")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER reject_state BEFORE UPDATE ON downloads
+        WHEN json_extract(NEW.data,'$.view.status')='Completed'
+        BEGIN SELECT RAISE(FAIL,'disk full'); END;",
+    )
+    .unwrap();
+    let manager = DownloadManager::open_in(root.path()).unwrap();
+    let item = manager.updates.borrow().downloads[0].clone();
+    assert_eq!(item.status, Status::Failed);
+    assert!(item.unsaved);
+    assert_eq!(fs::read(item.path()).unwrap(), b"expected");
+    drop(manager);
+    db.execute_batch("DROP TRIGGER reject_state").unwrap();
+    let manager = DownloadManager::open_in(root.path()).unwrap();
+    assert_eq!(
+        manager.updates.borrow().downloads[0].status,
+        Status::Completed
+    );
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}

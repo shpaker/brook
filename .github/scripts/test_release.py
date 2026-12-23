@@ -173,3 +173,15 @@ class Release(unittest.TestCase):
         api.side_effect = [[tag], [[dict(draft, draft=False, assets=assets)]]]
         publish.publish({}, "abc", "v0.2.0", Path("dist"))
         upload.assert_called_once()
+
+    @patch("publish.subprocess.run")
+    @patch("publish.api")
+    @patch("publish.checksums", return_value={"SHA256SUMS.sig": "0123"})
+    def test_retry_rejects_replaced_signature_without_touching_release(self, checksums, api, upload):
+        tag = {"ref": "refs/tags/v0.3.0", "object": {"sha": "abc"}}
+        release = {"draft": False, "tag_name": "v0.3.0",
+                   "assets": [{"name": "SHA256SUMS.sig", "digest": "sha256:abcd"}]}
+        api.side_effect = [[tag], [[release]]]
+        with self.assertRaisesRegex(ValueError, "Published assets differ"):
+            publish.publish({}, "abc", "v0.3.0", Path("dist"))
+        upload.assert_not_called()

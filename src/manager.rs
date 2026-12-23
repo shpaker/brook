@@ -509,6 +509,13 @@ impl Core {
         let i = self.index(id)?;
         let job = &mut self.jobs[i];
         files::clean_copy(job)?;
+        // A failed Completed transaction may leave only the final name
+        // after an exclusive move, or a verified copy beside its source.
+        if !restart && files::recover_published(job).unwrap_or(false) {
+            let part = self.db.complete(job)?;
+            self.cleanup(&part);
+            return Ok(());
+        }
         let previous = job.view.clone();
         job.view.set_status(Status::Queued);
         if let Err(e) = self.db.save(job) {
@@ -689,13 +696,7 @@ impl Core {
                     Ok(_) => {
                         #[cfg(test)]
                         crate::db::fault("published");
-                        let p = job.partial.take().unwrap();
-                        job.view.set_status(Status::Completed);
-                        if let Err(e) = self.db.replace(job, Some(&p)) {
-                            job.partial = Some(p);
-                            job.view.set_status(Status::Failed);
-                            return Err(e);
-                        }
+                        let p = self.db.complete(job)?;
                         #[cfg(test)]
                         crate::db::fault("completed");
                         self.cleanup(&p);

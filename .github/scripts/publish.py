@@ -93,10 +93,11 @@ def find_release(tag):
 
 def publish(pr, sha, tag, directory):
     hashes = checksums(directory, tag[1:])
+    expected = {name: f"sha256:{digest}" for name, digest in hashes.items()}
     ensure_tag(tag, sha)
     release = find_release(tag)
     if release and not release["draft"]:
-        if {a["name"] for a in release["assets"]} != hashes.keys():
+        if {a["name"]: a["digest"] for a in release["assets"]} != expected:
             raise ValueError("Published assets differ. Inspect the release before retrying.")
         print(f"{tag} is already published")
         return
@@ -124,9 +125,7 @@ Verify `SHA256SUMS.sig` using Brook's update key before checking your archive ag
                     "--clobber"], check=True)
     path = f"releases/{release['id']}"
     uploaded = api(path)
-    if {a["name"]: a["digest"] for a in uploaded["assets"]} != {
-        name: f"sha256:{digest}" for name, digest in hashes.items()
-    }:
+    if {a["name"]: a["digest"] for a in uploaded["assets"]} != expected:
         raise ValueError("Uploaded assets do not match the verified archives")
     if api(f"git/ref/tags/{tag}")["object"]["sha"] != sha:
         raise ValueError(f"{tag} moved during upload")
