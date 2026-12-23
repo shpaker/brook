@@ -19,7 +19,7 @@ The window sends Pause with an ID. The manager signals cancellation, interrupts 
 
 ## Releases
 
-The [version check](../.github/workflows/version.yml) compares the PR title and both Cargo versions against the base. For repository branches, the [update job](../.github/workflows/update-version.yml) uses code from main and reads the PR's Cargo files without checking out its sources. It verifies the two changed version lines and rechecks the title, branch and revisions before pushing. The brook-version environment restricts BROOK_VERSION_KEY to main. Rotate this deploy key separately from the release key.
+The [version check](../.github/workflows/version.yml) compares the PR title and both Cargo versions against the base. After a failed version check on a repository branch, a workflow_run trigger revalidates the PR against the current base and head. The [update job](../.github/workflows/update-version.yml) uses code from main and reads the PR's Cargo files without checking out its sources. It verifies the two changed version lines and rechecks the title, branch and revisions before pushing. The brook-version environment restricts BROOK_VERSION_KEY to main. Rotate this deploy key separately from the release key.
 
 [CI](../.github/workflows/ci.yml) tests the engine on three operating systems before merge and checks RustSec advisories weekly and on changes. Dependabot checks for Cargo and GitHub Actions version updates quarterly. After squash merge, release-plan finds the PR by commit and compares its version with the parent. Unchanged versions skip release builds except for BROOK_INITIAL_PR at 0.2.0.
 
