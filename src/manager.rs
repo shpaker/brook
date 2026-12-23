@@ -2,7 +2,7 @@ pub(crate) mod requests;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+mod views;
 use std::time::{
     Duration,
     Instant,
@@ -18,6 +18,7 @@ use tokio::sync::{
     watch,
 };
 use uuid::Uuid;
+pub use views::Downloads;
 
 use crate::db::{
     Db,
@@ -55,7 +56,7 @@ pub enum Command {
 
 #[derive(Clone, Debug)]
 pub struct Snapshot {
-    pub downloads: Arc<[Download]>,
+    pub downloads: Downloads,
     pub folder: PathBuf,
     pub window: Option<(u32, u32)>,
     pub selection: Option<(u64, Uuid)>,
@@ -66,23 +67,16 @@ pub struct Snapshot {
 }
 impl Snapshot {
     pub fn get(&self, id: Uuid) -> Option<&Download> {
-        self.downloads.iter().find(|d| d.id == id)
+        self.downloads.position(id).map(|i| &self.downloads[i])
     }
     pub fn busy(&self) -> bool {
-        self.downloads.iter().any(|d| d.status.busy())
+        self.downloads.queued().any(|d| d.status.busy())
     }
     pub fn unsaved(&self) -> bool {
         self.settings_unsaved || self.downloads.iter().any(|d| d.unsaved)
     }
     pub fn recent(&self) -> Vec<&Download> {
-        let mut rows: Vec<_> = self
-            .downloads
-            .iter()
-            .filter(|d| !d.status.queued())
-            .collect();
-        rows.sort_by_key(|d| std::cmp::Reverse(d.finished));
-        rows.truncate(5);
-        rows
+        self.downloads.recent()
     }
 }
 
@@ -107,7 +101,7 @@ impl DownloadManager {
         let (tx, rx) = mpsc::unbounded_channel();
         let (events, reports) = mpsc::unbounded_channel();
         let snapshot = Snapshot {
-            downloads: jobs.iter().map(|j| j.view.clone()).collect(),
+            downloads: Downloads::new(&jobs),
             folder: settings.folder.clone(),
             window: settings.window,
             selection: None,
@@ -129,6 +123,7 @@ impl DownloadManager {
             seq: 0,
             pausing: false,
             dirty: true,
+            rebuild: false,
         };
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(3)
@@ -199,6 +194,7 @@ struct Core {
     seq: u64,
     pausing: bool,
     dirty: bool,
+    rebuild: bool,
 }
 impl Core {
     async fn run(
@@ -257,6 +253,7 @@ impl Core {
 
     fn handle_command(&mut self, cmd: Command) -> Result<()> {
         self.seq += 1;
+        self.rebuild = true;
         self.dirty = true;
         let form = matches!(cmd, Command::Add { .. } | Command::SetFolder(_));
         let result = self.command(cmd);
@@ -289,6 +286,7 @@ impl Core {
             }
             _ => {}
         }
+        self.rebuild |= matches!(event, Event::End(_));
         let result = self.report(id, event);
         if let Err(e) = &result
             && let Some(run) = self.running.get_mut(&id)
@@ -323,7 +321,8 @@ impl Core {
                 }
                 Err(_) => (false, true),
             };
-            self.dirty |= (d.missing, d.inaccessible) != (missing, inaccessible);
+            self.rebuild |= (d.missing, d.inaccessible) != (missing, inaccessible);
+            self.dirty |= self.rebuild;
             d.missing = missing;
             d.inaccessible = inaccessible;
         }
@@ -333,28 +332,21 @@ impl Core {
         if !self.dirty && self.running.is_empty() {
             return;
         }
-        for job in &mut self.jobs {
-            if let Some(run) = self.running.get_mut(&job.view.id) {
-                run.tick(&mut job.view);
+        if self.rebuild {
+            self.snapshot.downloads = Downloads::new(&self.jobs);
+            self.rebuild = false;
+        }
+        let rows = &mut self.snapshot.downloads;
+        for (&id, run) in &mut self.running {
+            if let Some(i) = rows.position(id) {
+                run.tick(&mut self.jobs[i].view);
             }
         }
-        let waits = self.requests.waits();
-        self.snapshot.downloads = self
-            .jobs
-            .iter()
-            .map(|job| {
-                let mut d = job.view.clone();
-                if d.status.busy()
-                    && d.status != Status::Pausing
-                    && d.active == 0
-                    && let Some(&seconds) = waits.get(&d.id)
-                {
-                    d.set_status(Status::Waiting);
-                    d.retry_after = Some(seconds);
-                }
-                d
-            })
-            .collect();
+        rows.refresh(
+            &self.jobs,
+            self.running.keys().copied(),
+            &self.requests.waits(),
+        );
         out.send_replace(self.snapshot.clone());
         self.dirty = false;
     }
@@ -365,6 +357,13 @@ impl Core {
         self.dirty = true;
     }
     fn index(&self, id: Uuid) -> Result<usize> {
+        if !self.rebuild {
+            return self
+                .snapshot
+                .downloads
+                .position(id)
+                .context("Download no longer exists");
+        }
         self.jobs
             .iter()
             .position(|j| j.view.id == id)
@@ -450,7 +449,8 @@ impl Core {
                 self.cancel(idx)?
             }
         } else if matches!(cmd, Remove(_)) && !d.status.queued() {
-            self.db.remove(id)?;
+            files::clean_copy(&mut self.jobs[idx])?;
+            self.db.remove(&self.jobs[idx])?;
             if let Some(p) = self.jobs.remove(idx).partial {
                 self.cleanup(&p);
             }
@@ -478,12 +478,13 @@ impl Core {
         false
     }
     fn cleanup(&mut self, p: &crate::download::PartialFile) {
-        if let Err(e) = files::discard(p) {
+        if let Err(e) = self.db.cleanup(&p.path, p.identity) {
             self.notice(&format!("Temporary file left in place: {e}"));
         }
     }
 
     fn cancel(&mut self, idx: usize) -> Result<()> {
+        files::clean_copy(&mut self.jobs[idx])?;
         let mut view = self.jobs[idx].view.clone();
         view.set_status(Status::Canceled);
         view.saved = 0;
@@ -494,7 +495,10 @@ impl Core {
             view,
             partial: None,
         };
-        self.db.save(&canceled)?;
+        self.db
+            .replace(&canceled, self.jobs[idx].partial.as_ref())?;
+        #[cfg(test)]
+        crate::db::fault("canceled");
         let old = std::mem::replace(&mut self.jobs[idx], canceled);
         if let Some(p) = old.partial {
             self.cleanup(&p);
@@ -504,6 +508,7 @@ impl Core {
     fn start(&mut self, id: Uuid, restart: bool) -> Result<()> {
         let i = self.index(id)?;
         let job = &mut self.jobs[i];
+        files::clean_copy(job)?;
         let previous = job.view.clone();
         job.view.set_status(Status::Queued);
         if let Err(e) = self.db.save(job) {
@@ -544,6 +549,12 @@ impl Core {
             return result;
         }
         let r = self.running.get_mut(&id).context("Download has stopped")?;
+        if let Event::Create(nonempty, ack) = event {
+            if !*r.stop.borrow() {
+                let _ = ack.send(self.db.create(&self.jobs[idx], nonempty)?);
+            }
+            return Ok(());
+        }
         if let Event::Ready(part, base, total, ack) = event {
             if *r.stop.borrow() {
                 return Ok(());
@@ -572,7 +583,8 @@ impl Core {
             d.error = None;
             let old = j.partial.replace(*part);
             j.checkpoint();
-            self.db.save(&j)?;
+            self.db
+                .replace(&j, if r.restart { old.as_ref() } else { None })?;
             self.jobs[idx] = j;
             if r.restart
                 && let Some(p) = old
@@ -586,6 +598,11 @@ impl Core {
         let d = &mut job.view;
         r.tick(d);
         match event {
+            Event::StreamHash(hash, identity) => {
+                let p = job.partial.as_mut().context("Missing partial file")?;
+                p.stream_hash = Some(hash);
+                p.identity = identity;
+            }
             Event::Progress(i, n) => {
                 let old = r.live.insert(i, n).unwrap_or_default();
                 d.bytes = d.bytes.saturating_sub(old) + n;
@@ -618,6 +635,8 @@ impl Core {
                     + (range.end - range.start);
                 d.active = r.live.len();
                 self.db.save(job)?;
+                #[cfg(test)]
+                crate::db::fault("saved");
                 let _ = ack.send(());
                 return Ok(());
             }
@@ -654,16 +673,31 @@ impl Core {
                     .context("Missing partial file")?
                     .complete = true;
                 d.set_status(Status::Interrupted);
-                self.db.save(job)?;
-                match files::publish(job) {
-                    Ok(()) => {
+                let base = job.view.name.clone();
+                let publication = loop {
+                    self.db.save(job)?;
+                    #[cfg(test)]
+                    crate::db::fault("before_publish");
+                    match files::publish(job, |job| self.db.save(job)) {
+                        Ok(false) => {
+                            job.view.name = files::available(&job.view.folder, &base, |_| false)?
+                        }
+                        result => break result,
+                    }
+                };
+                match publication {
+                    Ok(_) => {
+                        #[cfg(test)]
+                        crate::db::fault("published");
                         let p = job.partial.take().unwrap();
                         job.view.set_status(Status::Completed);
-                        if let Err(e) = self.db.save(job) {
+                        if let Err(e) = self.db.replace(job, Some(&p)) {
                             job.partial = Some(p);
                             job.view.set_status(Status::Failed);
                             return Err(e);
                         }
+                        #[cfg(test)]
+                        crate::db::fault("completed");
                         self.cleanup(&p);
                         return Ok(());
                     }
@@ -696,12 +730,7 @@ impl Core {
                     .is_some_and(|p| p.plan.is_none() && !p.complete);
                 d.needs_restart |=
                     (!paused && changed && job.partial.is_some()) || (stream && d.bytes > 0);
-                if stream
-                    && d.bytes == 0
-                    && let Some(p) = job.partial.take()
-                {
-                    let _ = files::discard(&p);
-                }
+                let discard = stream && d.bytes == 0;
                 let exhausted = run.failures.exhausted();
                 d.set_status(if paused {
                     Status::Paused
@@ -717,8 +746,19 @@ impl Core {
                         e.to_string()
                     });
                 }
+                if discard && let Some(p) = job.partial.take() {
+                    if let Err(e) = self.db.replace(job, Some(&p)) {
+                        job.partial = Some(p);
+                        return Err(e);
+                    }
+                    self.cleanup(&p);
+                    return Ok(());
+                }
             }
         }
         self.db.save(job)
     }
 }
+
+#[cfg(test)]
+mod measure;
