@@ -177,6 +177,8 @@ pub(super) fn import(c: &Connection) -> Result<()> {
                             .unwrap_or_else(|| d.url.clone()),
                         etag: Some(tag),
                         plan: Some(plan),
+                        copy_id: None,
+                        stream_hash: None,
                         complete: saved.len() == map.len(),
                         single_on_restart: false,
                         saved,

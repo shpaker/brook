@@ -134,6 +134,11 @@ pub(crate) struct PartialFile {
     // A part is recorded only after the data is synced. Legacy entries have no digest.
     pub saved: BTreeMap<u32, String>,
     pub complete: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    // Identity of the exclusively created target and whether its copy was synced.
+    pub copy_id: Option<(file_id::FileId, bool)>,
     #[serde(default)]
     pub single_on_restart: bool,
 }

@@ -936,3 +936,111 @@ async fn rate_limit_remains_in_force_if_saving_the_deadline_fails() {
     wait(&mut m, |d| d.retry_after.is_some()).await;
     assert_eq!(server.received_requests().await.unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn oversized_lengths_fail_before_creating_a_partial_and_do_not_log_query_strings() {
+    use std::io::{
+        BufRead,
+        BufReader,
+        Write,
+    };
+    use std::net::TcpListener;
+    for headers in [
+        "200 OK\r\nContent-Length: 9223372036854775808",
+        "206 Partial Content\r\nContent-Range: bytes 0-0/18446744073709551615\r\nContent-Length: 1",
+        "206 Partial Content\r\nContent-Range: bytes 0-0/100\r\nContent-Length: 2",
+    ] {
+        let dir = profile();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!(
+            "http://{}/data?token=redact-this",
+            listener.local_addr().unwrap()
+        );
+        let server = std::thread::spawn(move || {
+            let (mut client, _) = listener.accept().unwrap();
+            for line in BufReader::new(&client).lines() {
+                if line.unwrap().is_empty() {
+                    break;
+                }
+            }
+            write!(client, "HTTP/1.1 {headers}\r\nConnection: close\r\n\r\n").unwrap();
+        });
+        let mut m = DownloadManager::open_in(dir.path()).unwrap();
+        add(&m, dir.path(), &url);
+        let d = wait(&mut m, |d| !d.status.busy()).await;
+        server.join().unwrap();
+        assert_eq!(d.status, Status::Failed);
+        assert!(!d.error.unwrap().contains("redact-this"));
+        assert!(!dir.path().join("data").exists());
+        assert!(
+            !fs::read_dir(dir.path()).unwrap().any(|e| e
+                .unwrap()
+                .path()
+                .extension()
+                .is_some_and(|s| s == "brook"))
+        );
+    }
+}
+
+// Hold three ranges just short of completion. Pause must never checkpoint a
+// response merely because the destination was preallocated to its final size.
+#[tokio::test]
+async fn pause_drops_only_unconfirmed_range_bytes() {
+    use std::io::{
+        BufRead,
+        BufReader,
+        Write,
+    };
+    use std::net::TcpListener;
+    let root = profile();
+    let dir = root.path();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/ranges", listener.local_addr().unwrap());
+    let (release, hold) = std::sync::mpsc::channel::<()>();
+    let (ready, received) = tokio::sync::oneshot::channel();
+    let server = std::thread::spawn(move || {
+        let mut open = Vec::new();
+        for index in 0..4 {
+            let (mut client, _) = listener.accept().unwrap();
+            let headers = BufReader::new(&client)
+                .lines()
+                .map(Result::unwrap)
+                .take_while(|line| !line.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n")
+                .to_lowercase();
+            let range = headers
+                .split("range: bytes=")
+                .nth(1)
+                .unwrap()
+                .lines()
+                .next()
+                .unwrap();
+            let n = if index == 0 { 1 } else { MB };
+            write!(client,"HTTP/1.1 206 Partial Content\r\nConnection: close\r\nETag: \"v1\"\r\nContent-Range: bytes {range}/52428800\r\nContent-Length: {n}\r\n\r\n").unwrap();
+            if index == 0 {
+                client.write_all(&[1]).unwrap();
+            } else {
+                client.write_all(&vec![1; n - 1]).unwrap();
+                open.push(client);
+            }
+        }
+        ready.send(()).unwrap();
+        let _ = hold.recv_timeout(Duration::from_secs(30));
+    });
+    let mut m = DownloadManager::open_in(dir).unwrap();
+    add(&m, dir, &url);
+    tokio::time::timeout(Duration::from_secs(15), received)
+        .await
+        .unwrap()
+        .unwrap();
+    let d = wait(&mut m, |d| d.active == 3).await;
+    m.send(Command::Pause(d.id)).unwrap();
+    let paused = wait(&mut m, |d| d.status == Status::Paused).await;
+    assert_eq!((paused.bytes, paused.saved), (0, 0));
+    drop(release);
+    server.join().unwrap();
+    drop(m);
+    let reopened = DownloadManager::open_in(dir).unwrap();
+    assert_eq!(reopened.updates.borrow().get(d.id).unwrap().bytes, 0);
+}

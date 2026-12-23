@@ -20,10 +20,6 @@ repo = "local"
 id = "fmt"
 name = "cargo fmt (nightly)"
 language = "system"
-# Нестабильные опции в rustfmt.toml (imports_granularity, imports_layout,
-# group_imports) понимает только nightly-rustfmt. Проксируем через bash,
-# чтобы сам хук оставался channel-agnostic, а рантайм брал nightly-бинари
-# из toolchain'а напрямую (rustup proxy по умолчанию резолвится в stable).
 entry = "bash -c 'NIGHTLY_BIN=\"$(dirname \"$(rustup which --toolchain nightly rustfmt)\")\"; PATH=\"$NIGHTLY_BIN:$PATH\" cargo fmt \"$@\"' --"
 types = ["rust"]
 pass_filenames = false

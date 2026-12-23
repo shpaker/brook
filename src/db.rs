@@ -1,4 +1,13 @@
+#[cfg(test)]
+mod crash;
 mod legacy;
+#[cfg(test)]
+pub(crate) fn fault(point: &str) {
+    if std::env::var("BROOK_TEST_ABORT").is_ok_and(|s| s == point) {
+        std::process::exit(83);
+    }
+}
+
 use std::collections::HashMap;
 use std::fs::{
     self,
@@ -30,7 +39,10 @@ use serde::{
 use uuid::Uuid;
 
 use crate::chunks::Policy;
-use crate::download::Job;
+use crate::download::{
+    Job,
+    PartialFile,
+};
 use crate::files;
 use crate::manager::requests::Cooldown;
 
@@ -78,7 +90,10 @@ impl Settings {
 const SCHEMA: &str = "
 CREATE TABLE downloads(id TEXT PRIMARY KEY, data TEXT NOT NULL);
 CREATE TABLE settings(id INTEGER PRIMARY KEY CHECK(id=1), data TEXT NOT NULL);
-PRAGMA user_version=4;";
+";
+const JOURNAL: &str = "
+CREATE TABLE file_ops(path TEXT PRIMARY KEY, owner TEXT NOT NULL, identity TEXT);
+PRAGMA user_version=5;";
 
 impl Db {
     pub fn open(root: Option<PathBuf>) -> Result<(Self, Settings, Vec<Job>)> {
@@ -108,12 +123,27 @@ impl Db {
         let mut conn = Connection::open(&path)?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         match version {
-            4 => {}
-            0 if !exists => init(&mut conn, &initial.unwrap(), false)?,
+            5 => {}
+            4 => {
+                let tx = conn.transaction()?;
+                tx.prepare("SELECT id, data FROM downloads")?;
+                tx.prepare("SELECT id, data FROM settings")?;
+                tx.execute_batch(JOURNAL)?;
+                #[cfg(test)]
+                fault("migration");
+                tx.commit()?;
+            }
+            0 if !exists || empty_database(&conn)? => {
+                let initial = match initial {
+                    Some(s) => s,
+                    None => Settings::initial(config)?,
+                };
+                init(&mut conn, &initial, false)?;
+            }
             1 if legacy::known(&conn).unwrap_or(false) => {
                 let settings = Settings::initial(config)?;
                 let backup = data.join(format!("brook-v1-{}.db.bak", Uuid::new_v4()));
-                conn.backup(rusqlite::MAIN_DB, &backup, None)?;
+                conn.backup(rusqlite::MAIN_DB, &backup, rusqlite::backup::NO_PROGRESS)?;
                 init(&mut conn, &settings, true)?;
             }
             _ => bail!("Unsupported database format in {}", data.display()),
@@ -151,7 +181,20 @@ impl Db {
             }
         }
         check_ownership(&mut jobs);
-        Ok((Self { conn, _lock: lock }, settings, jobs))
+        let db = Self { conn, _lock: lock };
+        for job in &mut jobs {
+            if let Err(e) = files::clean_copy(job) {
+                job.view.error = Some(e.to_string());
+                continue;
+            }
+            if files::recover_published(job).unwrap_or(false)
+                && let Err(e) = db.complete(job)
+            {
+                job.view.error = Some(e.to_string());
+            }
+        }
+        db.retry_cleanup(&jobs)?;
+        Ok((db, settings, jobs))
     }
     pub fn save(&self, j: &Job) -> Result<()> {
         save(&self.conn, j)
@@ -159,11 +202,149 @@ impl Db {
     pub fn settings(&self, s: &Settings) -> Result<()> {
         settings(&self.conn, s)
     }
-    pub fn remove(&self, id: Uuid) -> Result<()> {
-        self.conn
-            .execute("DELETE FROM downloads WHERE id=?", [id.to_string()])?;
+    pub fn create(&self, job: &Job, nonempty: bool) -> Result<(PathBuf, file_id::FileId)> {
+        let id = job.view.id;
+        let path = job
+            .view
+            .folder
+            .join(format!(".{id}-{}.brook", Uuid::new_v4()));
+        let raw = serde_json::to_string(&path)?;
+        // Reserve the name first. A crash before recording its identity must
+        // never authorize deleting a different file which reused that name.
+        self.conn.execute(
+            "INSERT INTO file_ops(path,owner) VALUES (?,?)",
+            params![raw, id.to_string()],
+        )?;
+        let identity = match files::create(&path, nonempty) {
+            Ok(id) => id,
+            Err(e) => {
+                if path
+                    .symlink_metadata()
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                {
+                    self.conn
+                        .execute("DELETE FROM file_ops WHERE path=?", [&raw])?;
+                }
+                return Err(e);
+            }
+        };
+        self.conn.execute(
+            "UPDATE file_ops SET identity=? WHERE path=?",
+            params![serde_json::to_string(&identity)?, raw],
+        )?;
+        #[cfg(test)]
+        fault("created");
+        Ok((path, identity))
+    }
+
+    // The replacement and the cleanup obligation commit together. Until
+    // then the old partial must remain usable by the last committed job.
+    pub fn replace(&self, job: &Job, old: Option<&PartialFile>) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        save(&tx, job)?;
+        if let Some(p) = old {
+            queue_cleanup(&tx, job.view.id, p)?;
+        }
+        if let Some(p) = &job.partial {
+            tx.execute(
+                "DELETE FROM file_ops WHERE path=? AND owner=?",
+                params![serde_json::to_string(&p.path)?, job.view.id.to_string()],
+            )?;
+        }
+        tx.commit()?;
         Ok(())
     }
+    pub fn complete(&self, job: &mut Job) -> Result<PartialFile> {
+        let part = job.partial.take().context("Missing partial file")?;
+        job.view.set_status(crate::Status::Completed);
+        if let Err(e) = self.replace(job, Some(&part)) {
+            job.partial = Some(part);
+            job.view.set_status(crate::Status::Failed);
+            job.view.unsaved = true;
+            return Err(e);
+        }
+        job.view.unsaved = false;
+        Ok(part)
+    }
+
+    pub fn remove(&self, job: &Job) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "DELETE FROM downloads WHERE id=?",
+            [job.view.id.to_string()],
+        )?;
+        if let Some(p) = &job.partial {
+            queue_cleanup(&tx, job.view.id, p)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn cleanup(&self, path: &Path, id: file_id::FileId) -> Result<()> {
+        files::discard_id(path, id)?;
+        self.conn.execute(
+            "DELETE FROM file_ops WHERE path=? AND identity=?",
+            params![serde_json::to_string(path)?, serde_json::to_string(&id)?],
+        )?;
+        Ok(())
+    }
+
+    fn retry_cleanup(&self, jobs: &[Job]) -> Result<()> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT path,owner,identity FROM file_ops")?;
+        let entries = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (raw, owner, identity) in entries {
+            let path: PathBuf = serde_json::from_str(&raw)?;
+            let id = Uuid::parse_str(&owner)?;
+            if !files::owned_name(id, &path)
+                || jobs.iter().any(|j| {
+                    j.view.path() == path || j.partial.as_ref().is_some_and(|p| p.path == path)
+                })
+            {
+                continue;
+            }
+            if let Some(identity) = identity {
+                let _ = self.cleanup(&path, serde_json::from_str(&identity)?);
+            } else if path
+                .symlink_metadata()
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            {
+                self.conn
+                    .execute("DELETE FROM file_ops WHERE path=?", [raw])?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn empty_database(c: &Connection) -> Result<bool> {
+    Ok(c.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema)
+        AND (SELECT application_id FROM pragma_application_id)=0",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
+fn queue_cleanup(tx: &Connection, id: Uuid, p: &PartialFile) -> Result<()> {
+    tx.execute(
+        "INSERT INTO file_ops VALUES (?,?,?)",
+        params![
+            serde_json::to_string(&p.path)?,
+            id.to_string(),
+            serde_json::to_string(&p.identity)?
+        ],
+    )?;
+    Ok(())
 }
 // Imported names can collide, including through an alias on a case-insensitive volume.
 fn check_ownership(jobs: &mut [Job]) {
@@ -212,9 +393,16 @@ fn settings(c: &Connection, s: &Settings) -> Result<()> {
 fn init(conn: &mut Connection, initial: &Settings, upgrade: bool) -> Result<()> {
     let tx = conn.transaction()?;
     tx.execute_batch(SCHEMA)?;
+    tx.execute_batch(JOURNAL)?;
     settings(&tx, initial)?;
+    #[cfg(test)]
+    if !upgrade {
+        fault("init");
+    }
     if upgrade {
-        legacy::import(&tx)?
+        legacy::import(&tx)?;
+        #[cfg(test)]
+        fault("import");
     }
     let integrity: String = tx.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
     ensure!(integrity == "ok", "Database integrity check failed");

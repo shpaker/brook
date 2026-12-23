@@ -1,27 +1,21 @@
-# Хранение прогресса и докачка
+# Persistence and recovery
 
-[Профиль](../src/db.rs) содержит настройки и одну запись на загрузку в SQLite. При запуске Brook захватывает `.brook.lock`. Перед [миграцией](../src/db/legacy.rs) известной схемы v1 создаётся резервная копия `brook-v1-*.db.bak`. Старые незавершённые задания ждут ручного продолжения. [Тесты профиля](../tests/profile.rs) проверяют все три варианта схемы.
+[SQLite](../src/db.rs) stores settings, download records and pending file operations. Brook takes an exclusive profile lock. It backs up supported v1 profiles as brook-v1-*.db.bak before [import](../src/db/legacy.rs). A transaction upgrades v4 to v5. Older builds cannot open a v5 profile. Unknown schemas are rejected. The [profile tests](../tests/profile.rs) exercise three historical layouts.
 
-## Что сохранено
+## Checkpoints
 
-[Временный файл](../src/files.rs) создаётся в папке назначения. Для части Brook пишет данные по смещению, проверяет длину ответа, синхронизирует файл и сохраняет номер и контрольную сумму BLAKE3 в базе. Заранее установленная длина файла ничего не говорит о прогрессе.
+The manager reserves a random name in the destination directory and records the file identity. For parallel transfers Brook writes each range at its assigned offset, checks its length, synchronizes the data, then commits the chunk number and BLAKE3 digest. File length alone is never evidence of completion.
 
-Во время передачи шкала учитывает и байты текущих запросов. После остановки остаётся сумма подтверждённых частей. Для 40 из 64 частей по 16 МиБ это 640 МиБ. При продолжении нужны только 24 недостающих диапазона и проверка версии.
+Live counters include in-flight bytes. Pausing keeps the sum of confirmed ranges. With 40 of 64 chunks saved at 16 MiB each, the checkpoint is 640 MiB. Resume needs a version probe and 24 missing requests. [Rate limits](chunking.md#rate-limits) persist even if the original download is canceled.
 
-В настройках профиля хранятся время окончания каждой [паузы после HTTP 429](chunking.md#ограничение-частоты-запросов) и шаг задержки. После перезапуска Brook ждёт оставшееся время. Ограничение действует и для новых файлов, даже если исходную загрузку отменили. Истёкшие сроки удаляются автоматически.
+## Resuming
 
-## Когда можно продолжить
+Brook validates ownership, size and chunk indices and checks saved hashes before resuming. Old profiles without digests acquire a baseline on first verification. Changes made before that baseline cannot be detected from those profiles.
 
-- Сверить владельца, размер файла и номера частей. При конфликте имён или повреждении карты Brook изолирует загрузку, оставляет файл на диске и открывает остальную очередь.
-- Сравнить BLAKE3 каждой сохранённой части с записью в базе. Для старых частей первая проверка задаёт исходную сумму. Обнаружить изменения, сделанные до неё, по старой базе невозможно.
-- Проверить итоговый URL, полный размер и сильный ETag. Для каждого диапазона использовать `If-Match`. Brook принимает только `206` с тем же сильным ETag, точными границами, полным размером и ожидаемой длиной тела. Основание — [RFC 9110, объединение диапазонов](https://www.rfc-editor.org/rfc/rfc9110.html#section-15.3.7.3).
-- Если на запрос с `If-Match` пришёл `412 Precondition Failed`, Brook останавливает параллельные запросы и ждёт завершения записей на диск. Если ни одна часть не подтверждена, Brook повторяет пробу и скачивает файл целиком. Даже если другой узел CDN вернул новый ETag, Brook не переходит обратно к диапазонам в этой попытке.
-- Если есть подтверждённые части, при смене версии или несовместимости Brook сохраняет их до явного выбора **Restart download**. Если источник не подтвердил версию диапазона, при явном перезапуске той же версии Brook запрашивает файл целиком. Обычный поток после обрыва с полученными байтами тоже требует явного перезапуска.
+Combining [HTTP ranges](https://www.rfc-editor.org/rfc/rfc9110.html#section-15.3.7.3) requires the same final URL, length and strong ETag. Each request uses If-Match. Brook requires a matching 206 response, validator, bounds and body length. On 412 it drains writers. If no chunks are confirmed it probes again and uses one stream, even if the validator changes. After confirmed progress, a changed source requires an explicit restart. Interrupted single streams with received data also need confirmation.
 
-При отмене или удалении записи Brook сначала фиксирует изменение в SQLite и только затем удаляет принадлежащий задаче временный файл. При ошибке записи паузы в SQLite окно остаётся открытым. Кнопка **Retry** повторяет сохранение. Закрытие через **Pause all and quit** завершается после подтверждения всех пауз.
+## Publication and cancellation
 
-## Завершение
+Brook rereads all completed ranges and compares digests before publication. It commits the candidate name, publishes without replacing existing files and records Completed with a pending cleanup entry. Where a hard link fails, supported platforms can rename exclusively. A collision selects a fresh name. If both are unsupported, Brook copies into a newly created destination and verifies it before completion. A failed publication retains the verified source for retry.
 
-После последнего чанка Brook перечитывает файл и проверяет все суммы. Окно показывает **Verifying**. Для этого нужен один дополнительный проход по диску. Полноту загрузки определяет карта частей, включая последний короткий диапазон. Brook создаёт жёсткую ссылку с незанятым именем, фиксирует `Completed`, затем удаляет временное имя. На файловой системе без жёстких ссылок сохранение может завершиться ошибкой. При повторе полностью полученный файл не требует обращения к сети. Это работает и при сбое после записи последней части, пока отметка о завершении ещё не попала в базу.
-
-[Тесты движка](../tests/engine.rs) проверяют изменение источника, усечение файла, повреждение без изменения длины и коллизии имён.
+Startup reconciles pending publication and retries cleanup. Cancel, removal and restart commit their replacement state and cleanup obligation together. Unknown owners and ambiguous files are left untouched. If saving fails during shutdown, retry after restoring disk space or permissions. [Subprocess tests](../src/db/crash.rs) terminate at persistence boundaries without running normal shutdown.

@@ -458,6 +458,11 @@ impl Brook {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(if self.history { "History" } else { "Brook" }),
             )
+            .child(if matches!(self.update, Update::Ready(_)) {
+                blue(Act::Updates, "Update", t, cx)
+            } else {
+                tool(Act::Updates, "info", "Brook updates", t, cx)
+            })
             .child(tool(Act::Add, "plus", "New download", t, cx));
         let mut base = div().size_full().flex().flex_col().child(header);
         if self.history {
@@ -469,12 +474,7 @@ impl Brook {
                 entries.push(self.row(d, t, cx).into_any_element())
             }
         } else {
-            let queue: Vec<_> = self
-                .state
-                .downloads
-                .iter()
-                .filter(|d| d.status.queued())
-                .collect();
+            let queue: Vec<_> = self.state.downloads.queued().collect();
             for (name, items) in [("Queue", queue), ("Recent", self.state.recent())] {
                 if !items.is_empty() {
                     entries.push(group(name, items.len(), t).into_any_element());
@@ -802,6 +802,75 @@ impl Brook {
                     .child(blue(Act::Confirm(id, dec), confirm, t, cx).bg(rgb(t.danger)));
                 title
             }
+            Sheet::Updates => {
+                body = body.child(format!("Installed version {}", env!("CARGO_PKG_VERSION")));
+                if let Update::Ready(package) = &self.update {
+                    body = body.child(format!(
+                        "Brook {} is ready to install. Open Brook again after it quits.",
+                        package.version
+                    ));
+                    let busy = self.state.busy();
+                    if busy {
+                        body=body.child("Pausing saves completed chunks. Single-stream downloads may have to start over.");
+                    }
+                    if !self.exiting {
+                        actions = actions
+                            .child(text_button(Act::Dismiss, "Later", t, cx))
+                            .child(blue(
+                                Act::Install,
+                                if busy {
+                                    "Pause all and update"
+                                } else {
+                                    "Update and quit"
+                                },
+                                t,
+                                cx,
+                            ));
+                    }
+                } else {
+                    match &self.update {
+                        Update::Idle => {}
+                        Update::Checking => body = body.child("Checking and downloading updates…"),
+                        Update::Current => body = body.child("Brook is up to date."),
+                        Update::Error(message) => {
+                            body = body.child(wrappable(message)).child(
+                                div().flex().child(text_button(
+                                    Act::Releases,
+                                    "Open releases",
+                                    t,
+                                    cx,
+                                )),
+                            );
+                        }
+                        Update::Installing => body = body.child("Installing update…"),
+                        Update::Ready(_) => unreachable!(),
+                    }
+                    if !self.exiting {
+                        actions = actions.child(text_button(Act::Dismiss, "Close", t, cx));
+                        if !matches!(self.update, Update::Checking) {
+                            actions =
+                                actions.child(blue(Act::CheckUpdates, "Check for Updates", t, cx));
+                        }
+                    }
+                }
+                if !self.exiting && !cfg!(debug_assertions) {
+                    body = body.child(div().flex().child(text_button(
+                        Act::ToggleUpdates,
+                        if self.automatic {
+                            "Disable automatic updates"
+                        } else {
+                            "Enable automatic updates"
+                        },
+                        t,
+                        cx,
+                    )));
+                }
+                if self.install_on_exit {
+                    "Saving progress…"
+                } else {
+                    "Brook updates"
+                }
+            }
             Sheet::Quit(explicit) => {
                 let count = self
                     .state
@@ -889,6 +958,10 @@ impl Render for Brook {
             .text_color(rgb(t.text))
             .text_size(px(14.))
             .on_key_down(cx.listener(Self::key))
+            .on_action(cx.listener(|s, _: &crate::CheckUpdates, w, cx| {
+                s.act(Act::Updates, 0., w, cx);
+                s.act(Act::CheckUpdates, 0., w, cx);
+            }))
             .on_action(cx.listener(|s, _: &NewDownload, w, cx| s.act(Act::Add, 0., w, cx)))
             .on_action(cx.listener(|s, _: &Search, w, cx| s.act(Act::History, 0., w, cx)))
             .on_action(cx.listener(|s, _: &Close, w, cx| {

@@ -1,3 +1,6 @@
+# Resolve rustup proxies before any toolchain-specific binaries on PATH.
+export PATH := if os() == "windows" { env_var("PATH") } else { env("CARGO_HOME", home_directory() / ".cargo") + "/bin:" + env_var("PATH") }
+
 default:
     @just --list
 
@@ -39,4 +42,5 @@ fmt:
 check:
     rustup run nightly cargo fmt --check
     rustup run 1.100.0 cargo clippy --locked --all-targets -- -D warnings
+    rustup run 1.100.0 cargo clippy --locked --no-default-features --all-targets -- -D warnings
     just test

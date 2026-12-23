@@ -84,7 +84,7 @@ fn content_range(raw: &str, want: &Range<u64>) -> Result<u64> {
             && want.end <= size,
         "Invalid content range"
     );
-    Ok(size)
+    supported_size(size)
 }
 
 #[derive(Debug)]
@@ -113,6 +113,16 @@ fn status(r: &Response) -> Result<()> {
         r.status() != StatusCode::OK || !r.headers().contains_key(CONTENT_RANGE),
         "Unexpected Content-Range in full response"
     );
+    if r.headers().contains_key(CONTENT_LENGTH) {
+        let v = header(r, CONTENT_LENGTH).context("Ambiguous Content-Length")?;
+        ensure!(
+            !v.is_empty()
+                && v.bytes().all(|b| b.is_ascii_digit())
+                && !r.headers().contains_key(TRANSFER_ENCODING),
+            "Invalid Content-Length"
+        );
+        supported_size(v.parse().context("Invalid Content-Length")?)?;
+    }
     encoding(r)
 }
 pub(crate) fn transient(e: &anyhow::Error) -> bool {
@@ -148,6 +158,23 @@ pub(crate) enum Reply {
     Response(Response),
 }
 
+fn supported_size(n: u64) -> Result<u64> {
+    ensure!(n <= i64::MAX as u64, "Unsupported file size");
+    Ok(n)
+}
+
+fn redirect(current: &Url, location: &str) -> Result<Url> {
+    let next = current
+        .join(location)
+        .context("Invalid redirect location")?;
+    let next = parse_url(next.as_str())?;
+    ensure!(
+        current.scheme() != "https" || next.scheme() == "https",
+        "Blocked insecure redirect from HTTPS to HTTP"
+    );
+    Ok(next)
+}
+
 fn reply(r: Response) -> Result<Reply> {
     if r.status() == StatusCode::TOO_MANY_REQUESTS {
         let delay = header(&r, RETRY_AFTER).and_then(|v| retry_after(v, SystemTime::now()));
@@ -155,11 +182,7 @@ fn reply(r: Response) -> Result<Reply> {
     }
     if matches!(r.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
         let location = header(&r, LOCATION).context("Missing redirect location")?;
-        let next = r
-            .url()
-            .join(location)
-            .context("Invalid redirect location")?;
-        return Ok(Reply::Redirect(parse_url(next.as_str())?));
+        return Ok(Reply::Redirect(redirect(r.url(), location)?));
     }
     Ok(Reply::Response(r))
 }
@@ -191,6 +214,10 @@ pub(crate) fn inspect(r: Response) -> Result<Probe> {
             full: Some(r),
         }),
         StatusCode::PARTIAL_CONTENT => {
+            ensure!(
+                r.content_length().is_none_or(|n| n == 1),
+                "Unexpected probe length"
+            );
             let range = header(&r, CONTENT_RANGE).context("Missing Content-Range")?;
             if range.eq_ignore_ascii_case("bytes 0-0/*") {
                 return Ok(Probe {
@@ -331,8 +358,18 @@ mod tests {
     }
 
     #[test]
+    fn redirects_never_downgrade_or_log_credentials() {
+        let src = parse_url("https://example.test/a?token=private").unwrap();
+        let err = redirect(&src, "http://example.test/b?key=private").unwrap_err();
+        assert!(!format!("{err:#}").contains("private"));
+        assert!(redirect(&src, "/b").is_ok());
+        assert!(redirect(&parse_url("http://example.test").unwrap(), "/b").is_ok());
+        assert!(redirect(&src, "https://other.example.test/a").is_ok());
+    }
+    #[test]
     fn range_bounds() {
         for bad in [
+            "bytes 0-10/18446744073709551615",
             "bytes 0-10/5",
             "bytes 0-10/*",
             "bytes 1-10/11",

@@ -30,7 +30,7 @@ Icon?
 .env.*
 !.env.example
 
-# Logs и runtime
+# Logs and runtime
 *.log
 logs/
 brook-*.jsonl
@@ -39,7 +39,7 @@ brook-*.jsonl
 /brook.db-shm
 /.brook.lock
 
-# AI-агенты (локальные конфиги / артефакты)
+# Local agent configuration and artifacts
 .claude/
 .cursor/
 .cursorrules
@@ -48,6 +48,12 @@ brook-*.jsonl
 .continue/
 .windsurf/
 .codex/
+!/.codex/
+/.codex/*
+!/.codex/config.toml
+!/.codex/agents/
+/.codex/agents/*
+!/.codex/agents/brook_*.toml
 .roo/
 .cline/
 .goose/
@@ -58,7 +64,7 @@ GEMINI.local.md
 .ai/
 .llm/
 
-# Временное
+# Temporary files
 *.tmp
 *.bak
 *.orig

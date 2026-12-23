@@ -15,6 +15,7 @@ pub use http::parse_url;
 pub use manager::{
     Command,
     DownloadManager,
+    Downloads,
     Snapshot,
 };
 pub use uuid::Uuid;

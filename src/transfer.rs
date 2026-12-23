@@ -49,6 +49,8 @@ use crate::manager::requests::{
 pub(crate) enum Event {
     Acquire(String, oneshot::Sender<Permit>),
     Release(Release),
+    Create(bool, oneshot::Sender<(std::path::PathBuf, file_id::FileId)>),
+    StreamHash(String, file_id::FileId),
     Ready(Box<PartialFile>, String, Option<u64>, oneshot::Sender<()>),
     Progress(u32, u64),
     Waiting(u32),
@@ -187,10 +189,9 @@ impl Transfer {
                 .map(|n| Plan::new(n, policy))
                 .transpose()?
                 .filter(|p| p.count() > 1);
-            let folder = d.folder;
-            let id = self.id;
-            let (path, identity) =
-                tokio::task::spawn_blocking(move || files::create(&folder, id, total)).await??;
+            let (tx, rx) = oneshot::channel();
+            self.send(Event::Create(total != Some(0), tx));
+            let (path, identity) = rx.await.context("Could not create temporary file")?;
             PartialFile {
                 identity,
                 path,
@@ -199,26 +200,39 @@ impl Transfer {
                 plan,
                 saved: BTreeMap::new(),
                 complete: false,
+                copy_id: None,
+                stream_hash: None,
                 single_on_restart: false,
             }
         };
+        if fresh && let Some(n) = p.plan.map(|plan| plan.total) {
+            let part = p.clone();
+            tokio::task::spawn_blocking(move || files::preallocate(&part, n)).await??;
+        }
         let (tx, rx) = oneshot::channel();
         self.send(Event::Ready(Box::new(p.clone()), name, total, tx));
         if rx.await.is_err() {
-            if fresh {
-                let _ = files::discard(&p);
-            }
             anyhow::bail!("Could not prepare download")
         }
         if let Some(plan) = p.plan {
             drop(permit);
             self.chunks(p, plan).await
         } else if total == Some(0) {
+            self.send(Event::StreamHash(
+                blake3::hash(&[]).to_hex().to_string(),
+                files::finish_empty(&p, 0)?,
+            ));
             Ok(0)
         } else {
             // A 200 response to the probe already contains the full file.
             let first = probe.full.map(move |response| (response, permit));
-            let (len, _, permit) = self.request(&p, 0, total, first).await?;
+            let (len, digest, permit) = self.request(&p, 0, total, first).await?;
+            let id = if len == 0 {
+                files::finish_empty(&p, 1)?
+            } else {
+                p.identity
+            };
+            self.send(Event::StreamHash(digest, id));
             permit.confirmed();
             Ok(len)
         }
@@ -347,15 +361,14 @@ impl Transfer {
             };
             let next = written
                 .checked_add(chunk.len() as u64)
+                .filter(|&n| n <= i64::MAX as u64)
                 .context("File too large")?;
             if expected.is_some_and(|n| next > n) {
                 file.flush().await?;
                 anyhow::bail!("Oversized response")
             }
             file.write_all(&chunk).await?;
-            if range.is_some() {
-                hash.update(&chunk);
-            }
+            hash.update(&chunk);
             *written = next;
             if last.elapsed() >= Duration::from_millis(100) {
                 self.send(Event::Progress(i, next));
@@ -370,8 +383,12 @@ impl Transfer {
             )
             .into());
         }
+        #[cfg(test)]
+        crate::db::fault("written");
         file.get_ref().sync_data().await?;
-        files::check(p, total.or(Some(*written)))?;
+        #[cfg(test)]
+        crate::db::fault("synced");
+        files::check(p, total.or(Some((*written).max(1))))?;
         Ok((hash.finalize().to_hex().to_string(), permit))
     }
 }

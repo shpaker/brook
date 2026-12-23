@@ -1,6 +1,6 @@
 mod input;
 mod render;
-
+mod update;
 use std::time::Duration;
 
 use brook::{
@@ -15,6 +15,7 @@ use gpui::prelude::*;
 use gpui::*;
 use input::TextInput;
 pub use input::bind;
+use update::State as Update;
 
 use crate::desktop;
 
@@ -38,6 +39,11 @@ enum Act {
     Confirm(Uuid, Decision),
     Minimize,
     Exit,
+    Updates,
+    CheckUpdates,
+    Releases,
+    Install,
+    ToggleUpdates,
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Decision {
@@ -53,6 +59,7 @@ enum Sheet {
     Menu(Uuid, f32),
     Confirm(Uuid, Decision),
     Quit(bool),
+    Updates,
 }
 pub struct Brook {
     engine: DownloadManager,
@@ -72,6 +79,10 @@ pub struct Brook {
     message_id: usize,
     submitting: bool,
     exiting: bool,
+    install_on_exit: bool,
+    update: Update,
+    automatic: bool,
+    installation: Option<file_id::FileId>,
 }
 
 impl Brook {
@@ -92,6 +103,27 @@ impl Brook {
             }
         })
         .detach();
+        if !cfg!(debug_assertions) {
+            cx.spawn(async move |this, cx| {
+                let mut wait = 5;
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_secs(wait))
+                        .await;
+                    let Ok(next) = this.update(cx, |this, cx| {
+                        if this.state.busy() || !this.automatic {
+                            return 60;
+                        }
+                        this.check_updates(cx);
+                        24 * 60 * 60
+                    }) else {
+                        break;
+                    };
+                    wait = next;
+                }
+            })
+            .detach();
+        }
         let weak = cx.weak_entity();
         window.on_window_should_close(cx, move |w, cx| {
             weak.update(cx, |this, cx| this.close(false, w, cx))
@@ -117,7 +149,64 @@ impl Brook {
             message_id: 0,
             submitting: false,
             exiting: false,
+            update: Update::Idle,
+            install_on_exit: false,
+            automatic: update::automatic(),
+            installation: update::installation().ok(),
         }
+    }
+    fn check_updates(&mut self, cx: &mut Context<Self>) {
+        if self.exiting
+            || matches!(
+                self.update,
+                Update::Ready(_) | Update::Installing | Update::Checking
+            )
+        {
+            return;
+        }
+        self.update = Update::Checking;
+        cx.notify();
+        let task = cx.background_executor().spawn(async { update::check() });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.update = match result {
+                    Ok(Some(pkg)) => Update::Ready(pkg),
+                    Ok(None) => Update::Current,
+                    Err(_) => Update::Error(
+                        "Could not retrieve a verified update. Try again later.".into(),
+                    ),
+                };
+                cx.notify()
+            });
+        })
+        .detach();
+    }
+    fn install(&mut self, cx: &mut Context<Self>) {
+        self.install_on_exit = false;
+        let Update::Ready(pkg) = std::mem::replace(&mut self.update, Update::Installing) else {
+            unreachable!()
+        };
+        let installation = self.installation;
+        let task = cx
+            .background_executor()
+            .spawn(async move { update::install(pkg, installation) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Err(error) = result {
+                    this.exiting = false;
+                    this.update = Update::Error(match error.downcast_ref::<update::Restore>() {
+                        Some(backup) => backup.to_string(),
+                        None => "Could not install Brook. Check folder permissions or download the release manually.".into(),
+                    });
+                    cx.notify()
+                } else {
+                    cx.quit()
+                }
+            });
+        })
+        .detach();
     }
     fn refresh(&mut self, state: Snapshot, w: &mut Window, cx: &mut Context<Self>) {
         let selected = state.selection != self.state.selection;
@@ -142,8 +231,12 @@ impl Brook {
                 self.scroll(id, cx)
             }
         }
-        if notice && let Some((_, msg)) = self.state.notice.clone() {
+        if notice
+            && !matches!(self.update, Update::Installing)
+            && let Some((_, msg)) = self.state.notice.clone()
+        {
             if self.exiting {
+                self.install_on_exit = false;
                 self.exiting = false;
             }
             self.toast(msg, cx);
@@ -159,8 +252,17 @@ impl Brook {
         {
             self.dismiss(w, cx)
         }
-        if self.exiting && self.state.paused_all {
-            cx.quit();
+        if self.exiting
+            && self.state.paused_all
+            && !self.state.busy()
+            && !self.state.unsaved()
+            && !matches!(self.update, Update::Installing)
+        {
+            if self.install_on_exit {
+                self.install(cx)
+            } else {
+                cx.quit()
+            }
         }
         cx.notify();
     }
@@ -178,8 +280,7 @@ impl Brook {
         }
         self.state
             .downloads
-            .iter()
-            .filter(|d| d.status.queued())
+            .queued()
             .chain(self.state.recent())
             .collect()
     }
@@ -238,6 +339,9 @@ impl Brook {
         self.url.read(cx).focus_handle(cx).focus(w, cx);
     }
     fn close(&mut self, explicit: bool, w: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.exiting {
+            return false;
+        }
         let size = w.viewport_size();
         self.send(
             Command::WindowSize(f32::from(size.width) as u32, f32::from(size.height) as u32),
@@ -445,6 +549,32 @@ impl Brook {
             Minimize => {
                 self.dismiss(w, cx);
                 w.minimize_window()
+            }
+            Updates if self.sheet.is_none() => {
+                self.sheet = Some(Sheet::Updates);
+                self.focus_modal(w, cx);
+            }
+            Releases if self.sheet == Some(Sheet::Updates) => {
+                cx.open_url("https://github.com/shpaker/brook/releases")
+            }
+            CheckUpdates if self.sheet == Some(Sheet::Updates) => self.check_updates(cx),
+            ToggleUpdates if self.sheet == Some(Sheet::Updates) => {
+                if update::set_automatic(!self.automatic).is_ok() {
+                    self.automatic = !self.automatic
+                } else {
+                    self.toast("Could not save update preferences", cx)
+                }
+            }
+            Install
+                if self.sheet == Some(Sheet::Updates)
+                    && matches!(self.update, Update::Ready(_)) =>
+            {
+                if self.engine.send(Command::PauseAll).is_ok() {
+                    self.exiting = true;
+                    self.install_on_exit = true;
+                } else {
+                    self.toast("Could not save progress", cx)
+                }
             }
             Exit => {
                 self.exiting = true;
