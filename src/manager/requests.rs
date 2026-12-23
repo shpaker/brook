@@ -61,6 +61,7 @@ enum Outcome {
 
 #[derive(Default)]
 pub(crate) struct Release {
+    owner: Uuid,
     origin: String,
     wave: u64,
     outcome: Outcome,
@@ -155,6 +156,7 @@ pub(super) struct Queue {
     active: usize,
     origins: HashMap<String, Origin>,
     pending: VecDeque<Pending>,
+    held: HashMap<Uuid, usize>,
 }
 
 impl Queue {
@@ -190,24 +192,41 @@ impl Queue {
         tx: &mpsc::UnboundedSender<(Uuid, Event)>,
     ) {
         let now = Instant::now();
-        // Skip blocked origins without occupying any of the twelve global slots.
-        for _ in 0..self.pending.len() {
-            if self.active == LIMIT {
-                break;
-            }
-            let request = self.pending.pop_front().unwrap();
+        if self.pending.is_empty() || self.active == LIMIT {
+            return;
+        }
+        self.pending.retain(|p| {
+            !p.reply.is_closed() && running.get(&p.id).is_some_and(|r| !*r.stop.borrow())
+        });
+        while self.active < LIMIT {
+            // Reserve one global slot for a different file, even if a large
+            // transfer is already stalled. Prefer the least served file, FIFO on ties.
+            let next = self
+                .pending
+                .iter()
+                .enumerate()
+                .filter_map(|(i, p)| {
+                    let held = self.held.get(&p.id).copied().unwrap_or_default();
+                    if held >= LIMIT - 1
+                        || self
+                            .origins
+                            .get(&p.origin)
+                            .is_some_and(|o| !o.available(now))
+                    {
+                        return None;
+                    }
+                    Some((held, i))
+                })
+                .min();
+            let Some((_, i)) = next else { break };
+            let request = self.pending.remove(i).unwrap();
             let id = request.id;
-            if request.reply.is_closed() || running.get(&id).is_none_or(|r| *r.stop.borrow()) {
-                continue;
-            }
+            *self.held.entry(id).or_default() += 1;
             let host = self.origins.entry(request.origin.clone()).or_default();
-            if !host.available(now) {
-                self.pending.push_back(request);
-                continue;
-            }
             host.active += 1;
             self.active += 1;
             let release = Release {
+                owner: id,
                 origin: request.origin,
                 wave: host.wave,
                 outcome: Outcome::Released,
@@ -227,10 +246,16 @@ impl Queue {
         saved: &mut HashMap<String, Cooldown>,
     ) -> bool {
         let Release {
+            owner,
             origin,
             wave,
             outcome,
         } = release;
+        let held = self.held.get_mut(&owner).expect("outstanding permit");
+        *held -= 1;
+        if *held == 0 {
+            self.held.remove(&owner);
+        }
         self.active -= 1;
         let host = self.origins.get_mut(&origin).unwrap();
         host.active -= 1;
@@ -357,5 +382,49 @@ mod tests {
         }
         assert!(a.exhausted());
         assert_eq!(b.count, 1);
+    }
+}
+
+#[cfg(test)]
+mod fairness {
+    use super::*;
+    #[test]
+    fn late_small_download_can_start_while_ranges_are_stalled() {
+        let mut queue = Queue::default();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut running = HashMap::new();
+        let mut held = Vec::new();
+        for count in [LIMIT, 1] {
+            let id = Uuid::new_v4();
+            let now = Instant::now();
+            running.insert(
+                id,
+                Running {
+                    failures: Failures::default(),
+                    stop: tokio::sync::watch::channel(false).0,
+                    cancel: false,
+                    restart: false,
+                    live: HashMap::new(),
+                    last: now,
+                    sample: now,
+                    previous: 0,
+                    failed: None,
+                },
+            );
+            for _ in 0..count {
+                let (reply, rx) = oneshot::channel();
+                held.push(rx);
+                queue.push(id, "https://example.test".into(), reply);
+            }
+            queue.dispatch(&running, &tx);
+        }
+        let small = held
+            .last_mut()
+            .unwrap()
+            .try_recv()
+            .expect("small request was blocked");
+        assert_eq!(queue.active, LIMIT);
+        assert!(held[LIMIT - 1].try_recv().is_err());
+        drop(small);
     }
 }
