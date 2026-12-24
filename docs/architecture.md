@@ -9,13 +9,17 @@ GPUI  ── Command ──► DownloadManager ──► Transfer ──► HTTP
                            └──► SQLite
 ```
 
-The [window](../src/ui.rs) owns selection, search, scrolling and dialogs. The [manager](../src/manager.rs) serializes commands and events and owns the database connection. Tokio workers continue while the window is minimized. The watch channel publishes the newest snapshot. Its Downloads collection preserves indexing and ordered iteration, sharing an immutable base with an index and recent results across progress ticks. Active records overlay that base. Structural changes rebuild the index. Consumers previously relying on an Arc slice should use iter(), len() or indexing.
+The [manager](../src/manager.rs) serializes commands and events and owns the database connection. The watch channel publishes the newest snapshot. Its Downloads collection preserves indexing and ordered iteration, sharing an immutable base with an index and recent results across progress ticks. Active records overlay that base. Structural changes rebuild the index.
 
 [Chunk arithmetic](../src/chunks.rs) is independent of I/O. [Transfers](../src/transfer.rs) request permits before each HTTP operation, including redirects. [Response validation](../src/http.rs) handles validators, ranges, redirects and Retry-After. The [scheduler](../src/manager/requests.rs) updates origin limits and persists [cooldowns](chunking.md#rate-limits). File ownership and publication belong to [files.rs](../src/files.rs).
 
+## Desktop lifetime
+
+The [frontend](frontend.md) uses one session for the tray, queue and history. The queue opens in a compact panel or a regular window when the tray is unavailable. These surfaces share a view, a snapshot subscription and one in-memory download draft. The session owns the manager and stays alive with all windows closed.
+
 ## Pausing
 
-The window sends Pause with an ID. The manager signals cancellation, interrupts network waits and drains pending writes. It recomputes confirmed progress, persists Paused and publishes a snapshot. PauseAll waits for every worker and unsaved record. See [recovery](resume.md) and [engine tests](../tests/engine.rs).
+The view sends Pause with an ID. The manager signals cancellation, interrupts network waits and drains pending writes. It recomputes confirmed progress, persists Paused and publishes a snapshot. Quit waits for the manager to publish all previously queued commands before checking for active downloads. After a confirmed PauseAll, the session waits for a snapshot acknowledging the pause with no busy or unsaved records. See [recovery](resume.md) and [engine tests](../tests/engine.rs).
 
 ## Releases
 

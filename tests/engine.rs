@@ -89,6 +89,104 @@ async fn ranges(len: usize, version: Arc<AtomicUsize>) -> MockServer {
         .await;
     server
 }
+
+#[tokio::test]
+async fn form_replies_identify_each_add_even_when_watch_updates_coalesce() {
+    let root = profile();
+    let downloads = tempdir().unwrap();
+    let m = DownloadManager::open_in(root.path()).unwrap();
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(30)))
+        .mount(&server)
+        .await;
+    let submit = |name: &str| {
+        m.send_form(Command::Add {
+            url: format!("{}/{name}", server.uri()),
+            folder: downloads.path().into(),
+            set_default: false,
+        })
+        .unwrap()
+    };
+    let first = submit("first").await.unwrap().unwrap().unwrap();
+    // Closing immediately after Add must already see a busy queue.
+    assert!(m.updates.borrow().get(first).unwrap().status.busy());
+    let duplicate = submit("first#again");
+    let second = submit("second");
+    let second = second.await.unwrap().unwrap().unwrap();
+    assert_ne!(first, second);
+    assert_eq!(m.updates.borrow().selection.unwrap().1, second);
+    assert_eq!(duplicate.await.unwrap().unwrap(), Some(first));
+    assert_eq!(m.updates.borrow().downloads.len(), 2);
+}
+
+#[tokio::test]
+async fn quit_observes_an_ordinary_start_or_resume_before_the_next_progress_tick() {
+    let root = profile();
+    let downloads = tempdir().unwrap();
+    let mut m = DownloadManager::open_in(root.path()).unwrap();
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(30)))
+        .mount(&server)
+        .await;
+    add(&m, downloads.path(), &server.uri());
+    m.flush_commands().unwrap().await.unwrap();
+    let id = m.updates.borrow().downloads[0].id;
+    assert!(m.updates.borrow().busy());
+    m.send(Command::Pause(id)).unwrap();
+    wait(&mut m, |d| d.status == Status::Paused).await;
+    m.send(Command::Resume(id)).unwrap();
+    m.flush_commands().unwrap().await.unwrap();
+    assert!(m.updates.borrow().get(id).unwrap().status.busy());
+}
+
+#[tokio::test]
+async fn form_errors_are_addressed_and_dropped_receivers_do_not_cancel_commands() {
+    let root = profile();
+    let downloads = tempdir().unwrap();
+    let m = DownloadManager::open_in(root.path()).unwrap();
+    assert!(m.send_form(Command::PauseAll).is_err());
+    let set_folder = || Command::SetFolder(downloads.path().into());
+    drop(m.send_form(set_folder()).unwrap());
+    m.send(Command::WindowSize(530, 410)).unwrap();
+    let invalid_folder = || Command::SetFolder(downloads.path().join("missing"));
+    let folder_error = m.send_form(invalid_folder()).unwrap();
+    let add_error = m
+        .send_form(Command::Add {
+            url: "invalid".into(),
+            folder: downloads.path().into(),
+            set_default: false,
+        })
+        .unwrap();
+    assert_eq!(
+        add_error.await.unwrap().unwrap_err().to_string(),
+        "Enter an HTTP or HTTPS URL"
+    );
+    assert_eq!(
+        folder_error.await.unwrap().unwrap_err().to_string(),
+        "Choose a writable folder"
+    );
+    {
+        let state = m.updates.borrow();
+        assert_eq!(state.folder, downloads.path().canonicalize().unwrap());
+        assert_eq!(state.window, Some((530, 410)));
+        assert!(state.form_error.is_none());
+        assert_eq!(state.notice.as_ref().unwrap().1, "Default folder updated");
+    }
+
+    // Ordinary send still delivers form failures through the shared snapshot.
+    m.send(invalid_folder()).unwrap();
+    assert_eq!(
+        m.send_form(set_folder()).unwrap().await.unwrap().unwrap(),
+        None
+    );
+    assert_eq!(
+        m.updates.borrow().form_error.as_ref().unwrap().1,
+        "Choose a writable folder"
+    );
+}
+
 #[tokio::test]
 async fn parallel_pause_restart_and_short_tail() {
     let root = profile();

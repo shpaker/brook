@@ -28,6 +28,7 @@ app: build
     plutil -insert CFBundleShortVersionString -string "$version" "$plist"
     plutil -insert CFBundleVersion -string "$version" "$plist"
     plutil -insert LSMinimumSystemVersion -string 15.0 "$plist"
+    plutil -insert LSUIElement -bool YES "$plist"
     plutil -insert NSHighResolutionCapable -bool YES "$plist"
     codesign --force --sign - "$app"
     codesign --verify --strict "$app"

@@ -1,0 +1,56 @@
+# Desktop frontend
+
+Brook has one download queue. The tray panel and the regular window are two ways to display it. A separate history window can stay open alongside either one. Closing a view releases its GPUI resources. The application session keeps transfers running even when there are no windows.
+
+## Ownership
+
+```text
+App
+└── Shell
+    ├── Tray (optional) ── events ──► Shell
+    ├── Session ◄── snapshots ── DownloadManager
+    │           └── commands ───► DownloadManager
+    ├── Queue slot     ── DownloadsView (Panel or Main) ──┐
+    └── History slot   ── DownloadsView (History) ────────┴── observe the same Session
+```
+
+| Module | Responsibility |
+| --- | --- |
+| [main.rs](../src/main.rs) | Start GPUI in explicit quit mode, bind application shortcuts and show a startup error if the profile cannot open. |
+| [shell.rs](../src/ui/shell.rs) | Own the tray, the session entity and two window slots. Route application actions, position the panel and switch to a regular window if needed. |
+| [session.rs](../src/ui/session.rs) | Own the manager, one snapshot subscription, the queue summary, one draft, update state and exit coordination. |
+| [ui.rs](../src/ui.rs) | Handle input and row actions. Each view owns its selection, scroll position, focus, search query and local menus. |
+| [render.rs](../src/ui/render.rs) and [input.rs](../src/ui/input.rs) | Draw shared controls, rows, menus and sheets. Keep GPUI text fields and cursor state in their window. |
+| [presentation.rs](../src/ui/presentation.rs) | Derive the tray status and header speed from the same snapshot. Format row labels, sizes, dates and progress. |
+| [tray.rs](../src/ui/tray.rs) | Define events, menu commands, status and icon artwork shared by both adapters. |
+| [desktop.rs](../src/desktop.rs) and [update.rs](../src/ui/update.rs) | Open or reveal files, supply assets and handle platform-specific update operations. |
+
+## From a click to a window
+
+A tray click, a menu choice or a shortcut enters the shell through the same event path. Native callbacks enqueue events. GPUI defers dispatch until the originating view releases its borrow. Each slot moves through closed, opening and open. Repeated requests reuse the existing window or wait for the pending open. Close callbacks check the window ID so a delayed callback cannot clear its replacement.
+
+| Surface | Content | On close |
+| --- | --- | --- |
+| Panel | Compact queue and five recent results | Hide the panel and keep the session. Losing focus also hides it, except during folder selection. |
+| Main | The same queue in a regular, resizable window | Request a safe exit. Offer to minimize while downloading so the queue stays accessible without a tray. |
+| History | Searchable list of all downloads | Release this window only. |
+
+The [macOS and Windows adapter](../src/ui/tray/native.rs) converts the tray icon position to logical coordinates on its display. The shell fits the panel to the visible area and centers it when the host supplies no anchor. The [Linux adapter](../src/ui/tray/linux.rs) registers a StatusNotifierItem on a worker thread. Wayland controls final placement. Missing or timed-out registration, lost tray service or a panel creation error opens Main with the existing session.
+
+## Shared state and local interaction
+
+The [manager](../src/manager.rs) serializes commands and publishes snapshots. Views read the latest snapshot to render rows and validate actions by download ID. A change from another window can invalidate a row menu, details sheet or confirmation. The view dismisses it on refresh. History keeps its own query and selection when the queue selects a new download.
+
+**New Download** always targets the queue. The session reads a valid clipboard link on creation of a fresh draft. Edits update the draft in memory. Reopening the panel rebuilds the fields from that draft. A folder picker or submission result applies only to its originating draft ID. Canceling the form or successfully adding a download clears it. Setting a default folder keeps it open.
+
+The watch channel can skip intermediate snapshots. For Add and SetFolder, `send_form` puts the command on the normal queue and returns a one-shot reply after snapshot publication. The form uses that reply to show an error or accept the result, even if its window closed in the meantime.
+
+## Quit and installation
+
+Before deciding whether to quit, the session locks new actions and calls `flush_commands`. The manager publishes the effect of earlier commands, including a resume sent immediately before quit. Active downloads and unsaved changes require confirmation. Before a confirmed quit or update, the session checks again for newly active downloads. It sends PauseAll and waits for a snapshot with pause acknowledged, no active transfers and no unsaved changes. Application shutdown drops the tray and joins the manager.
+
+## Extending the frontend
+
+Add a cross-window action to the shell event path. Put shared state in the session and window-local interaction in the view. Add queue behavior to the manager and expose it through commands and snapshots. Keep platform callbacks independent of download logic.
+
+For manual checks, use a temporary `BROOK_APP_DIR`, a separate download directory and a local HTTP fixture. Open history twice, return to a draft after hiding the panel, remove a row while its menu is open in the other window, and quit immediately after Resume. Verify that a download completes byte for byte with every window closed. Repeat startup without a tray and verify the queue remains reachable.

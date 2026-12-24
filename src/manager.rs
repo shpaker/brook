@@ -15,6 +15,7 @@ use anyhow::{
 };
 use tokio::sync::{
     mpsc,
+    oneshot,
     watch,
 };
 use uuid::Uuid;
@@ -80,8 +81,16 @@ impl Snapshot {
     }
 }
 
+enum Request {
+    Command {
+        command: Command,
+        reply: Option<oneshot::Sender<Result<Option<Uuid>>>>,
+    },
+    Flush(oneshot::Sender<()>),
+}
+
 pub struct DownloadManager {
-    tx: Option<mpsc::UnboundedSender<Command>>,
+    tx: Option<mpsc::UnboundedSender<Request>>,
     pub updates: watch::Receiver<Snapshot>,
     owner: Option<std::thread::JoinHandle<()>>,
 }
@@ -139,10 +148,41 @@ impl DownloadManager {
         })
     }
     pub fn send(&self, cmd: Command) -> Result<()> {
+        self.enqueue(Request::Command {
+            command: cmd,
+            reply: None,
+        })
+    }
+
+    /// Submit Add or SetFolder on the same queue as `send`. The reply follows
+    /// snapshot publication and contains the new or duplicate ID for Add.
+    /// Form errors go to the caller alone. Dropping the receiver does not cancel the command.
+    pub fn send_form(&self, command: Command) -> Result<oneshot::Receiver<Result<Option<Uuid>>>> {
+        ensure!(
+            matches!(command, Command::Add { .. } | Command::SetFolder(_)),
+            "Expected Add or SetFolder"
+        );
+        let (reply, result) = oneshot::channel();
+        self.enqueue(Request::Command {
+            command,
+            reply: Some(reply),
+        })?;
+        Ok(result)
+    }
+
+    /// Publish all commands queued before this call, including ordinary
+    /// retries and resumes. Read the watch channel after the reply.
+    pub fn flush_commands(&self) -> Result<oneshot::Receiver<()>> {
+        let (reply, result) = oneshot::channel();
+        self.enqueue(Request::Flush(reply))?;
+        Ok(result)
+    }
+
+    fn enqueue(&self, request: Request) -> Result<()> {
         self.tx
             .as_ref()
             .unwrap()
-            .send(cmd)
+            .send(request)
             .map_err(|_| anyhow::anyhow!("Download manager stopped"))
     }
 }
@@ -199,7 +239,7 @@ struct Core {
 impl Core {
     async fn run(
         mut self,
-        mut commands: mpsc::UnboundedReceiver<Command>,
+        mut commands: mpsc::UnboundedReceiver<Request>,
         mut events: mpsc::UnboundedReceiver<(Uuid, Event)>,
         out: watch::Sender<Snapshot>,
     ) {
@@ -209,7 +249,7 @@ impl Core {
         loop {
             let result = tokio::select! {
                 cmd = commands.recv(), if !closing => match cmd {
-                    Some(cmd) => self.handle_command(cmd),
+                    Some(request) => self.handle_command(request, &out),
                     None => {
                         closing = true;
                         self.pause_all();
@@ -251,16 +291,30 @@ impl Core {
         }
     }
 
-    fn handle_command(&mut self, cmd: Command) -> Result<()> {
+    fn handle_command(&mut self, request: Request, out: &watch::Sender<Snapshot>) -> Result<()> {
+        let (command, reply) = match request {
+            Request::Flush(reply) => {
+                self.publish(out);
+                let _ = reply.send(());
+                return Ok(());
+            }
+            Request::Command { command, reply } => (command, reply),
+        };
         self.seq += 1;
         self.rebuild = true;
         self.dirty = true;
-        let form = matches!(cmd, Command::Add { .. } | Command::SetFolder(_));
-        let result = self.command(cmd);
+        let form = matches!(command, Command::Add { .. } | Command::SetFolder(_));
+        let result = self.command(command);
+        if let Some(reply) = reply {
+            // A quit request immediately after submission must see the new queue.
+            self.publish(out);
+            let _ = reply.send(result);
+            return Ok(());
+        }
         if form && let Err(e) = &result {
             self.snapshot.form_error = Some((self.seq, e.to_string()));
         }
-        result
+        result.map(|_| ())
     }
 
     fn handle_event(&mut self, id: Uuid, event: Event) -> Result<()> {
@@ -378,12 +432,13 @@ impl Core {
             }
         }
     }
-    fn command(&mut self, cmd: Command) -> Result<()> {
+    fn command(&mut self, cmd: Command) -> Result<Option<Uuid>> {
         use Command::*;
         if let WindowSize(w, h) = cmd {
             self.settings.window = Some((w, h));
             self.snapshot.window = self.settings.window;
-            return self.db.settings(&self.settings);
+            self.db.settings(&self.settings)?;
+            return Ok(None);
         }
         ensure!(!self.pausing, "Pausing downloads");
         self.snapshot.paused_all = false;
@@ -395,9 +450,12 @@ impl Core {
                     job.view.unsaved = false;
                 }
                 self.pause_all();
-                return Ok(());
+                return Ok(None);
             }
-            SetFolder(folder) => return self.folder(files::folder(&folder)?),
+            SetFolder(folder) => {
+                self.folder(files::folder(&folder)?)?;
+                return Ok(None);
+            }
             Add {
                 url,
                 folder,
@@ -409,8 +467,8 @@ impl Core {
                     self.folder(folder.clone())?;
                 }
                 let view = Download::new(url, folder);
-                if self.duplicate(&view) {
-                    return Ok(());
+                if let Some(id) = self.duplicate(&view) {
+                    return Ok(Some(id));
                 }
                 let id = view.id;
                 let job = Job {
@@ -423,7 +481,7 @@ impl Core {
                     return Err(e);
                 }
                 self.snapshot.selection = Some((self.seq, id));
-                return Ok(());
+                return Ok(Some(id));
             }
             Pause(id) | Cancel(id) | Remove(id) | Resume(id) | Retry(id) | Restart(id) => id,
             WindowSize(..) => unreachable!(),
@@ -431,8 +489,8 @@ impl Core {
         let idx = self.index(id)?;
         let d = self.jobs[idx].view.clone();
         if d.status.resumable() && matches!(cmd, Resume(_) | Retry(_) | Restart(_)) {
-            if self.duplicate(&d) {
-                return Ok(());
+            if let Some(id) = self.duplicate(&d) {
+                return Ok(Some(id));
             }
             let reset = matches!(cmd, Restart(_));
             ensure!(!d.needs_restart || reset, "Restart confirmation required");
@@ -455,7 +513,7 @@ impl Core {
                 self.cleanup(&p);
             }
         }
-        Ok(())
+        Ok(None)
     }
     fn folder(&mut self, folder: PathBuf) -> Result<()> {
         self.settings.folder = folder.clone();
@@ -464,18 +522,17 @@ impl Core {
         self.notice("Default folder updated");
         Ok(())
     }
-    fn duplicate(&mut self, d: &Download) -> bool {
-        if let Some(j) = self.jobs.iter().find(|j| {
+    fn duplicate(&mut self, d: &Download) -> Option<Uuid> {
+        let job = self.jobs.iter().find(|j| {
             j.view.id != d.id
                 && j.view.status.queued()
                 && j.view.url == d.url
                 && j.view.folder == d.folder
-        }) {
-            self.snapshot.selection = Some((self.seq, j.view.id));
-            self.notice("Already in queue");
-            return true;
-        }
-        false
+        })?;
+        let id = job.view.id;
+        self.snapshot.selection = Some((self.seq, id));
+        self.notice("Already in queue");
+        Some(id)
     }
     fn cleanup(&mut self, p: &crate::download::PartialFile) {
         if let Err(e) = self.db.cleanup(&p.path, p.identity) {
