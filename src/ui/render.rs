@@ -1,15 +1,6 @@
-use chrono::{
-    DateTime,
-    Local,
-};
-
+use super::presentation::*;
 use super::*;
-use crate::{
-    Close,
-    NewDownload,
-    Quit,
-    Search,
-};
+use crate::Close;
 
 #[derive(Clone, Copy)]
 struct Theme {
@@ -59,143 +50,6 @@ impl Theme {
     }
 }
 
-fn bytes(n: u64) -> String {
-    let mut v = n as f64;
-    let mut units = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"].into_iter();
-    let mut unit = units.next().unwrap();
-    for u in units {
-        if v < 1024. {
-            break;
-        }
-        v /= 1024.;
-        unit = u;
-    }
-    if v >= 100. || v.fract() < 0.05 {
-        format!("{v:.0} {unit}")
-    } else {
-        format!("{v:.1} {unit}")
-    }
-}
-fn time(sec: u64) -> String {
-    match sec {
-        0..60 => format!("{sec}s"),
-        60..3600 => format!("{}m {}s", sec / 60, sec % 60),
-        _ => format!("{}h {}m", sec / 3600, (sec / 60) % 60),
-    }
-}
-fn date(ts: u64, full: bool) -> String {
-    DateTime::from_timestamp(ts as i64, 0)
-        .map(|d| {
-            d.with_timezone(&Local)
-                .format(if full { "%b %e, %Y · %H:%M" } else { "%b %e" })
-                .to_string()
-        })
-        .unwrap_or_default()
-}
-fn verifying(d: &Download) -> bool {
-    d.status == Status::Downloading && d.parts > 0 && d.saved == d.parts
-}
-
-fn label(d: &Download) -> &'static str {
-    if d.missing {
-        return "File not found";
-    }
-    if d.inaccessible {
-        return "File unavailable";
-    }
-    match d.status {
-        Status::Queued => "Queued",
-        Status::Downloading if verifying(d) => "Verifying",
-        Status::Downloading => "Downloading",
-        Status::Waiting if d.retry_after.is_some() => "Rate limited",
-        Status::Waiting => "Waiting to retry",
-        Status::Pausing => "Pausing…",
-        Status::Paused => "Paused",
-        Status::Interrupted => "Interrupted",
-        Status::Completed => "Completed",
-        Status::Failed => "Failed",
-        Status::Canceled => "Canceled",
-    }
-}
-fn primary(d: &Download) -> (&'static str, &'static str) {
-    match d.status {
-        Status::Canceled | Status::Completed if d.missing || d.status == Status::Canceled => {
-            ("rotate-ccw", "Download again")
-        }
-        Status::Completed => ("folder-open", "Show in folder"),
-        Status::Paused | Status::Interrupted => ("play", "Resume"),
-        Status::Failed => ("rotate-ccw", "Retry"),
-        Status::Pausing => ("pause", "Pausing…"),
-        _ => ("pause", "Pause"),
-    }
-}
-fn percent(d: &Download) -> Option<f32> {
-    d.total
-        .filter(|&n| n > 0)
-        .map(|n| (d.bytes as f32 / n as f32).min(1.))
-}
-fn wrappable(value: &str) -> String {
-    use unicode_segmentation::UnicodeSegmentation;
-    value.graphemes(true).collect::<Vec<_>>().join("\u{200b}")
-}
-fn meta(d: &Download) -> String {
-    let size = d.total.map(bytes).unwrap_or_else(|| "Unknown size".into());
-    if verifying(d) {
-        return format!("{size}  ·  Checking saved chunks");
-    }
-    let mut fields = Vec::new();
-    if d.status.queued() && d.status != Status::Queued {
-        if let Some(seconds) = d.retry_after {
-            fields.push(format!(
-                "Retry in {}:{:02}:{:02}",
-                seconds / 3600,
-                seconds / 60 % 60,
-                seconds % 60
-            ));
-        } else if d.status == Status::Downloading && d.speed > 0 {
-            if let Some(total) = d.total {
-                fields.push(format!(
-                    "{} left",
-                    time(total.saturating_sub(d.bytes).div_ceil(d.speed))
-                ));
-            }
-        } else if let Some(reason) = &d.error {
-            fields.push(reason.clone())
-        } else if d.status == Status::Paused && d.needs_restart {
-            fields.push("Restart required".into())
-        } else if d.status == Status::Paused && d.parallel() && d.saved == 0 {
-            fields.push("No complete chunks yet".into())
-        } else if d.status != Status::Downloading
-            && let Some(p) = percent(d)
-        {
-            fields.push(format!("{:.0}%", p * 100.))
-        }
-        fields.push(format!("{} of {size}", bytes(d.bytes)));
-        if d.speed > 0 && d.status == Status::Downloading {
-            fields.push(format!("{}/s", bytes(d.speed)))
-        }
-    } else {
-        if d.status != Status::Completed || d.missing || d.inaccessible {
-            fields.push(label(d).into())
-        }
-        if d.status == Status::Failed {
-            if let Some(e) = &d.error {
-                fields.push(e.clone())
-            }
-            if d.bytes > 0 {
-                fields.push(format!("{} saved", bytes(d.bytes)))
-            }
-        } else {
-            if d.status != Status::Canceled {
-                fields.push(size)
-            }
-            fields.push(d.domain.clone());
-            fields.push(date(d.finished.unwrap_or(d.created), false));
-        }
-    }
-    fields.join("  ·  ")
-}
-
 fn icon(name: &'static str, size: f32, color: u32) -> impl IntoElement {
     svg()
         .path(name)
@@ -217,7 +71,12 @@ impl Render for Tip {
             .child(self.0.clone())
     }
 }
-fn button(action: Act, title: &'static str, t: Theme, cx: &mut Context<Brook>) -> Stateful<Div> {
+fn button(
+    action: Act,
+    title: &'static str,
+    t: Theme,
+    cx: &mut Context<DownloadsView>,
+) -> Stateful<Div> {
     div()
         .id(SharedString::from(format!("{action:?}")))
         .role(Role::Button)
@@ -253,7 +112,7 @@ fn tool(
     name: &'static str,
     title: &'static str,
     t: Theme,
-    cx: &mut Context<Brook>,
+    cx: &mut Context<DownloadsView>,
 ) -> Stateful<Div> {
     button(action, title, t, cx)
         .w(px(32.))
@@ -264,7 +123,7 @@ fn text_button(
     action: Act,
     title: &'static str,
     t: Theme,
-    cx: &mut Context<Brook>,
+    cx: &mut Context<DownloadsView>,
 ) -> Stateful<Div> {
     button(action, title, t, cx)
         .px_3()
@@ -273,7 +132,12 @@ fn text_button(
         .border_color(rgb(t.line))
         .child(title)
 }
-fn blue(action: Act, title: &'static str, t: Theme, cx: &mut Context<Brook>) -> Stateful<Div> {
+fn blue(
+    action: Act,
+    title: &'static str,
+    t: Theme,
+    cx: &mut Context<DownloadsView>,
+) -> Stateful<Div> {
     button(action, title, t, cx)
         .px_3()
         .bg(rgb(t.blue))
@@ -315,7 +179,7 @@ fn group(title: &'static str, count: usize, t: Theme) -> Div {
         )
 }
 
-impl Brook {
+impl DownloadsView {
     fn row(&self, d: &Download, t: Theme, cx: &mut Context<Self>) -> Stateful<Div> {
         let id = d.id;
         let (glyph, tint) = desktop::icon(&d.path());
@@ -436,9 +300,7 @@ impl Brook {
             .border_b_1()
             .border_color(rgb(t.line))
             .bg(rgb(t.face));
-        if self.history {
-            header = header.child(tool(Act::Back, "arrow-left", "Back", t, cx));
-        } else {
+        if !self.history() {
             header = header.child(
                 div()
                     .size(px(26.))
@@ -456,20 +318,31 @@ impl Brook {
                     .flex_1()
                     .text_size(px(16.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(if self.history { "History" } else { "Brook" }),
+                    .child(if self.history() { "History" } else { "Brook" }),
             )
-            .child(if matches!(self.update, Update::Ready(_)) {
-                blue(Act::Updates, "Update", t, cx)
-            } else {
-                tool(Act::Updates, "info", "Brook updates", t, cx)
+            .when_some(self.session.read(cx).summary.speed(), |header, speed| {
+                header.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(t.muted))
+                        .child(speed),
+                )
             })
-            .child(tool(Act::Add, "plus", "New download", t, cx));
+            .child(
+                if matches!(self.session.read(cx).update, Update::Ready(_)) {
+                    blue(Act::Updates, "Update", t, cx)
+                } else {
+                    tool(Act::Updates, "info", "Brook updates", t, cx)
+                },
+            )
+            .child(tool(Act::Add, "plus", "New download", t, cx))
+            .child(tool(Act::AppMenu, "ellipsis", "Brook menu", t, cx));
         let mut base = div().size_full().flex().flex_col().child(header);
-        if self.history {
+        if self.history() {
             base = base.child(div().flex_none().px_4().pt_3().child(self.query.clone()));
         }
         let mut entries = Vec::new();
-        if self.history {
+        if self.history() {
             for d in self.rows(cx) {
                 entries.push(self.row(d, t, cx).into_any_element())
             }
@@ -485,7 +358,7 @@ impl Brook {
             }
         }
         if entries.is_empty() {
-            let no_match = self.history && !self.query.read(cx).content.is_empty();
+            let no_match = self.history() && !self.query.read(cx).content.is_empty();
             base = base.child(
                 div()
                     .flex_1()
@@ -527,16 +400,16 @@ impl Brook {
         } else {
             base = base.child(
                 div()
-                    .id(if self.history { "history" } else { "queue" })
+                    .id(if self.history() { "history" } else { "queue" })
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .track_scroll(if self.history { &self.all } else { &self.list })
+                    .track_scroll(&self.list)
                     .p_2()
                     .children(entries),
             );
         }
-        if !self.history {
+        if !self.history() {
             base = base.child(
                 div()
                     .flex_none()
@@ -554,20 +427,8 @@ impl Brook {
         }
         base
     }
-    fn menu(
-        &self,
-        d: &Download,
-        y: f32,
-        w: &Window,
-        t: Theme,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        let id = d.id;
-        let cancel = d.status.queued();
-        let top = (y + 15.)
-            .min(f32::from(w.viewport_size().height) - 150.)
-            .max(5.);
-        let mut menu = div()
+    fn menu_box(&self, top: f32, title: String, t: Theme) -> Stateful<Div> {
+        div()
             .id("options")
             .track_focus(&self.modal)
             .tab_group()
@@ -589,8 +450,38 @@ impl Brook {
                     .px_2()
                     .py_1()
                     .text_color(rgb(t.muted))
-                    .child(d.name.clone()),
+                    .child(title),
+            )
+    }
+
+    fn app_menu(&self, t: Theme, cx: &mut Context<Self>) -> Stateful<Div> {
+        let mut menu = self.menu_box(44., self.session.read(cx).summary.status().text, t);
+        for &(event, title) in tray::MENU {
+            menu = menu.child(
+                button(Act::Dispatch(event), title, t, cx)
+                    .w_full()
+                    .justify_start()
+                    .pl_2()
+                    .child(title),
             );
+        }
+        menu.on_mouse_down_out(cx.listener(|s, _, w, cx| s.dismiss(w, cx)))
+    }
+
+    fn menu(
+        &self,
+        d: &Download,
+        y: f32,
+        w: &Window,
+        t: Theme,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let id = d.id;
+        let cancel = d.status.queued();
+        let top = (y + 15.)
+            .min(f32::from(w.viewport_size().height) - 150.)
+            .max(5.);
+        let mut menu = self.menu_box(top, d.name.clone(), t);
         for (act, title, glyph) in [
             (Act::Details(id), "Download details", "info"),
             (Act::Copy(id), "Copy download link", "copy"),
@@ -638,6 +529,7 @@ impl Brook {
             .justify_end()
             .items_center()
             .gap_2();
+        let exiting = self.session.read(cx).locked();
         let title = match sheet {
             Sheet::Add => {
                 body = body
@@ -660,9 +552,18 @@ impl Brook {
                                 .child("Set as default"),
                         ),
                     );
-                actions = actions
-                    .child(text_button(Act::Dismiss, "Cancel", t, cx))
-                    .child(blue(Act::Submit, "Download", t, cx));
+                if let Some(draft) = &self.session.read(cx).draft {
+                    if let Some(error) = &draft.error {
+                        body = body.child(div().text_color(rgb(t.danger)).child(wrappable(error)));
+                    }
+                    if draft.submitting {
+                        actions = actions.child("Saving…");
+                    } else {
+                        actions = actions
+                            .child(text_button(Act::Dismiss, "Cancel", t, cx))
+                            .child(blue(Act::Submit, "Download", t, cx));
+                    }
+                }
                 "New download"
             }
             Sheet::Details(id) => {
@@ -804,7 +705,7 @@ impl Brook {
             }
             Sheet::Updates => {
                 body = body.child(format!("Installed version {}", env!("CARGO_PKG_VERSION")));
-                if let Update::Ready(package) = &self.update {
+                if let Update::Ready(package) = &self.session.read(cx).update {
                     body = body.child(format!(
                         "Brook {} is ready to install. Open Brook again after it quits.",
                         package.version
@@ -813,7 +714,7 @@ impl Brook {
                     if busy {
                         body=body.child("Pausing saves completed chunks. Single-stream downloads may have to start over.");
                     }
-                    if !self.exiting {
+                    if !exiting {
                         actions = actions
                             .child(text_button(Act::Dismiss, "Later", t, cx))
                             .child(blue(
@@ -828,7 +729,7 @@ impl Brook {
                             ));
                     }
                 } else {
-                    match &self.update {
+                    match &self.session.read(cx).update {
                         Update::Idle => {}
                         Update::Checking => body = body.child("Checking and downloading updates…"),
                         Update::Current => body = body.child("Brook is up to date."),
@@ -845,18 +746,18 @@ impl Brook {
                         Update::Installing => body = body.child("Installing update…"),
                         Update::Ready(_) => unreachable!(),
                     }
-                    if !self.exiting {
+                    if !exiting {
                         actions = actions.child(text_button(Act::Dismiss, "Close", t, cx));
-                        if !matches!(self.update, Update::Checking) {
+                        if !matches!(self.session.read(cx).update, Update::Checking) {
                             actions =
                                 actions.child(blue(Act::CheckUpdates, "Check for Updates", t, cx));
                         }
                     }
                 }
-                if !self.exiting && !cfg!(debug_assertions) {
+                if !exiting && !cfg!(debug_assertions) {
                     body = body.child(div().flex().child(text_button(
                         Act::ToggleUpdates,
-                        if self.automatic {
+                        if self.session.read(cx).automatic {
                             "Disable automatic updates"
                         } else {
                             "Enable automatic updates"
@@ -865,7 +766,9 @@ impl Brook {
                         cx,
                     )));
                 }
-                if self.install_on_exit {
+                if self.session.read(cx).exit == Some(ExitMode::Install)
+                    && !matches!(self.session.read(cx).update, Update::Installing)
+                {
                     "Saving progress…"
                 } else {
                     "Brook updates"
@@ -901,7 +804,7 @@ impl Brook {
                     t,
                     cx,
                 ));
-                if self.exiting {
+                if exiting {
                     "Saving progress…"
                 } else if unsaved {
                     "Progress not saved"
@@ -909,7 +812,7 @@ impl Brook {
                     "Downloads in progress"
                 }
             }
-            Sheet::Menu(..) => unreachable!(),
+            Sheet::Menu(..) | Sheet::AppMenu => unreachable!(),
         };
         let available = f32::from(w.viewport_size().width) - 26.;
         div()
@@ -946,7 +849,7 @@ impl Brook {
     }
 }
 
-impl Render for Brook {
+impl Render for DownloadsView {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = Theme::new(w);
         let mut root = div()
@@ -958,20 +861,9 @@ impl Render for Brook {
             .text_color(rgb(t.text))
             .text_size(px(14.))
             .on_key_down(cx.listener(Self::key))
-            .on_action(cx.listener(|s, _: &crate::CheckUpdates, w, cx| {
-                s.act(Act::Updates, 0., w, cx);
-                s.act(Act::CheckUpdates, 0., w, cx);
-            }))
-            .on_action(cx.listener(|s, _: &NewDownload, w, cx| s.act(Act::Add, 0., w, cx)))
-            .on_action(cx.listener(|s, _: &Search, w, cx| s.act(Act::History, 0., w, cx)))
             .on_action(cx.listener(|s, _: &Close, w, cx| {
-                if s.close(false, w, cx) {
+                if s.close(w, cx) {
                     w.remove_window()
-                }
-            }))
-            .on_action(cx.listener(|s, _: &Quit, w, cx| {
-                if s.close(true, w, cx) {
-                    cx.quit()
                 }
             }))
             .child(self.content(t, cx));
@@ -984,7 +876,9 @@ impl Render for Brook {
                 .items_center()
                 .justify_center()
                 .occlude();
-            if let Sheet::Menu(id, y) = sheet {
+            if sheet == Sheet::AppMenu {
+                overlay = overlay.child(self.app_menu(t, cx));
+            } else if let Sheet::Menu(id, y) = sheet {
                 if let Some(d) = self.state.get(id) {
                     overlay = overlay.child(self.menu(d, y, w, t, cx))
                 }

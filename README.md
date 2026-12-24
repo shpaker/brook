@@ -1,6 +1,6 @@
 # Brook
 
-Brook is a desktop download manager for macOS, Windows and Linux. Its compact window shows the queue, speed, time remaining and five recent results. **Show all downloads** opens a searchable history.
+Brook is a desktop download manager for macOS, Windows and Linux. It starts in the menu bar or system tray. Click the download icon to see the queue, speed, time remaining and five recent results. **Show all downloads** opens a separate searchable history window.
 
 <img src="docs/brook.png" alt="Brook showing an active archive download, a paused disk image and three recent files" width="510">
 
@@ -16,15 +16,23 @@ Choose the archive for your platform from [GitHub Releases](https://github.com/s
 
 The macOS bundle has an ad hoc signature and no Developer ID notarization. Windows builds lack Authenticode signatures. Gatekeeper or SmartScreen may warn or block launch. Linux builds target Ubuntu 24.04 with X11 or Wayland, XCB, xkbcommon, Fontconfig, ALSA and a compatible graphics driver. Use `ldd ./brook` to check shared libraries.
 
+## Using the tray
+
+Click the icon again, press Esc on the queue or switch to another app to hide the panel. Downloads continue with all windows closed. The icon shows whether the queue is idle, active, paused or needs attention. Right-click the icon or use **⋯** in the header to see the active count, total speed and shortcuts.
+
+On Linux, Brook uses StatusNotifierItem. If clicking the icon opens a menu, choose **Show Brook**. On Wayland the compositor places the panel. If the tray is unavailable, Brook opens the same queue in a regular window.
+
 ## Downloads
 
 Press **+**, enter an HTTP or HTTPS link, check the folder and choose **Download**. Brook suggests a suitable clipboard link. **Set as default** remembers the folder. Brook blocks redirects from HTTPS to HTTP.
+
+Brook keeps one draft in memory. Hiding the panel preserves the link and folder. Opening **New Download** from history or the tray returns to that draft, even if the clipboard has changed. **Cancel**, a successful submission or quitting Brook clears it.
 
 When a server supports ranges and a strong version validator, Brook downloads parts in parallel. Pausing discards unconfirmed bytes from the progress counter. **Resume** continues from verified parts after a pause or restart. If a server rejects the first range before any progress was saved, Brook can switch to one stream. If the source changed after a checkpoint or a single stream was interrupted, Brook asks before starting over.
 
 Click a completed document to open it. Programs and unknown formats are revealed in their folder. Use **⋯** for details, copying a link, cancellation or removing a history entry. Removing a completed entry keeps the file. Links can contain credentials. Brook retains links locally for resuming and copying.
 
-When closing an active queue, **Keep downloading** minimizes the window. **Pause all and quit** saves progress and exits. Resume manually after reopening.
+Use **Quit Brook** to exit. If downloads are active, **Pause all and quit** saves progress and exits. Resume manually after reopening. When the tray is unavailable, closing the regular queue window also offers **Keep downloading** to minimize it.
 
 | Action | macOS | Windows and Linux |
 | --- | --- | --- |
@@ -62,6 +70,6 @@ cargo test --locked --no-default-features
 
 On macOS, `just app` builds a locally signed `target/release/Brook.app`. Run `just check` for formatting, Clippy and tests. Set `BROOK_APP_DIR` to isolate a test profile. Only one instance can own each profile. Brook backs up supported v1 profiles before importing them.
 
-Read the [architecture](docs/architecture.md), [chunking rules](docs/chunking.md), [recovery model](docs/resume.md), [audit](docs/audit.md) and [contribution guide](CONTRIBUTING.md).
+Read the [architecture](docs/architecture.md), [desktop frontend](docs/frontend.md), [chunking rules](docs/chunking.md), [recovery model](docs/resume.md), [audit](docs/audit.md) and [contribution guide](CONTRIBUTING.md).
 
 [Lucide](https://lucide.dev/) icons use the [bundled license](assets/LICENSE). The text input derives from the [GPUI example](https://docs.rs/crate/gpui/0.3.0/source/examples/input.rs) under [Apache 2.0](assets/GPUI-LICENSE).

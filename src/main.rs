@@ -15,15 +15,10 @@ fn main() {
     }
 
     let app = gpui_platform::application().with_assets(desktop::Icons);
-    app.on_reopen(|cx| {
-        if let Some(handle) = cx.windows().first().cloned() {
-            let _ = handle.update(cx, |_, window, cx| {
-                window.activate_window();
-                cx.activate(true)
-            });
-        }
-    });
-    app.run(|cx| {
+    #[cfg(target_os = "macos")]
+    let app = app.with_windowing(WindowingRequest::Headless);
+    app.on_reopen(ui::reopen);
+    app.with_quit_mode(QuitMode::Explicit).run(|cx| {
         ui::bind(cx);
 
         cx.bind_keys([
@@ -72,48 +67,20 @@ fn main() {
             MenuItem::action("Close Window", Close),
             MenuItem::action("Quit Brook", Quit),
         ])]);
-        cx.on_window_closed(|cx, _| {
-            if cx.windows().is_empty() {
-                cx.quit()
-            }
-        })
-        .detach();
-        let engine = DownloadManager::open();
-        let (w, h) = engine
-            .as_ref()
-            .ok()
-            .and_then(|m| m.updates.borrow().window)
-            .unwrap_or((510, 500));
-        let mut initial = size(px(w.max(380) as f32), px(h.max(370) as f32));
-        if let Some(display) = cx.primary_display() {
-            let b = display.visible_bounds().size;
-            initial.width = initial.width.min(b.width);
-            initial.height = initial.height.min(b.height - px(36.));
-        }
-        let bounds = Bounds::centered(None, initial, cx);
-        let opts = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            window_min_size: Some(size(px(380.), px(370.))),
-            app_id: Some("brook".into()),
-            ..Default::default()
-        };
-        match engine {
-            Ok(engine) => cx
-                .open_window(opts, move |window, cx| {
-                    window.set_window_title("Brook");
-                    cx.new(|cx| ui::Brook::new(engine, window, cx))
-                })
-                .detach_and_log_err(cx),
+        match DownloadManager::open() {
+            Ok(engine) => ui::start(engine, cx),
             Err(error) => {
                 eprintln!("{error:#}");
-                cx.open_window(opts, move |window, cx| {
+                cx.set_activation_policy(ActivationPolicy::Regular);
+                cx.set_quit_mode(QuitMode::LastWindowClosed);
+                cx.open_window(ui::regular_options(None, cx), move |window, cx| {
                     window.set_window_title("Brook");
                     cx.new(|_| StartupError(error.to_string()))
                 })
-                .detach_and_log_err(cx)
+                .detach_and_log_err(cx);
+                cx.activate(true);
             }
         }
-        cx.activate(true);
     })
 }
 

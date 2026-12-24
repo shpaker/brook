@@ -32,6 +32,8 @@ def package(version, output, unpacked):
         for key in ("CFBundleVersion", "CFBundleShortVersionString"):
             if plist[key] != version:
                 raise ValueError(f"Incorrect {key}")
+        if plist.get("LSUIElement") is not True:
+            raise ValueError("Expected LSUIElement=true")
         subprocess.run(["codesign", "--verify", "--strict", app], check=True)
         subprocess.run(["lipo", binary, "-verify_arch", "arm64"], check=True)
     elif sys.platform == "win32":
