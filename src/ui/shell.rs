@@ -6,6 +6,10 @@ use tray::{
     Tray,
 };
 
+use super::preferences::{
+    PreferencesView,
+    PreferencesWindow,
+};
 use super::*;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -15,17 +19,15 @@ pub(super) enum Surface {
     History,
 }
 
-type Handle = WindowHandle<DownloadsView>;
-
 #[derive(Default)]
-enum Slot {
+enum Slot<V: 'static> {
     #[default]
     Closed,
     Opening,
-    Open(Handle),
+    Open(WindowHandle<V>),
 }
 
-impl Slot {
+impl<V: Render + 'static> Slot<V> {
     fn closed(&mut self, id: WindowId) {
         if matches!(self, Self::Open(handle) if handle.window_id() == id) {
             *self = Self::Closed;
@@ -45,8 +47,10 @@ impl Slot {
 
 struct Shell {
     session: Entity<Session>,
-    queue: Slot,
-    history: Slot,
+    queue: Slot<DownloadsView>,
+    history: Slot<DownloadsView>,
+    settings: Slot<PreferencesView>,
+    about: Slot<PreferencesView>,
     tray: Option<Tray>,
     last_status: Option<(Instant, tray::Status)>,
 }
@@ -79,10 +83,15 @@ pub(crate) fn start(engine: DownloadManager, cx: &mut App) {
         tray,
         queue: Slot::Closed,
         history: Slot::Closed,
+        settings: Slot::Closed,
+        about: Slot::Closed,
         last_status: None,
     });
     cx.on_action(|_: &crate::NewDownload, cx| dispatch(Event::Add, cx))
         .on_action(|_: &crate::Search, cx| dispatch(Event::History, cx))
+        .on_action(|_: &crate::ShowDownloads, cx| dispatch(Event::History, cx))
+        .on_action(|_: &crate::OpenSettings, cx| dispatch(Event::Settings, cx))
+        .on_action(|_: &crate::About, cx| dispatch(Event::About, cx))
         .on_action(|_: &crate::CheckUpdates, cx| dispatch(Event::Updates, cx))
         .on_action(|_: &crate::Quit, cx| dispatch(Event::Quit, cx));
     cx.on_window_closed(|cx, id| {
@@ -90,6 +99,8 @@ pub(crate) fn start(engine: DownloadManager, cx: &mut App) {
             let shell = cx.global_mut::<Shell>();
             shell.queue.closed(id);
             shell.history.closed(id);
+            shell.settings.closed(id);
+            shell.about.closed(id);
         });
     })
     .detach();
@@ -169,6 +180,8 @@ impl Shell {
                 self.show(Surface::History, None, cx);
                 return;
             }
+            Event::Settings => return self.show_preferences(PreferencesWindow::Settings, cx),
+            Event::About => return self.show_preferences(PreferencesWindow::About, cx),
             Event::Add => self.session.update(cx, |s, cx| s.new_download(None, cx)),
             Event::Updates => self.session.update(cx, |s, cx| s.updates(true, cx)),
             Event::Quit => {
@@ -184,7 +197,7 @@ impl Shell {
         }
     }
 
-    fn slot(&mut self, surface: Surface) -> &mut Slot {
+    fn slot(&mut self, surface: Surface) -> &mut Slot<DownloadsView> {
         if surface == Surface::History {
             &mut self.history
         } else {
@@ -213,13 +226,15 @@ impl Shell {
         let state = &session.read(cx).state;
         let options = if surface == Surface::Panel {
             panel_options(anchor, state, cx)
+        } else if surface == Surface::History {
+            window_options((800, 500), size(px(550.), px(370.)), cx)
         } else {
             regular_options(state.window, cx)
         };
         cx.activate(true);
         let opening = cx.open_window(options, move |w, cx| {
             w.set_window_title(if surface == Surface::History {
-                "Brook — History"
+                "Library"
             } else {
                 "Brook"
             });
@@ -250,11 +265,63 @@ impl Shell {
         })
         .detach();
     }
+
+    fn preferences_slot(&mut self, kind: PreferencesWindow) -> &mut Slot<PreferencesView> {
+        match kind {
+            PreferencesWindow::Settings => &mut self.settings,
+            PreferencesWindow::About => &mut self.about,
+        }
+    }
+
+    fn show_preferences(&mut self, kind: PreferencesWindow, cx: &mut App) {
+        let slot = self.preferences_slot(kind);
+        match slot {
+            Slot::Opening => return,
+            Slot::Open(handle)
+                if handle
+                    .update(cx, |_, w, cx| {
+                        cx.activate(true);
+                        w.activate_window();
+                    })
+                    .is_ok() =>
+            {
+                return;
+            }
+            _ => {}
+        }
+        *slot = Slot::Opening;
+        let session = self.session.clone();
+        let options = kind.options(cx);
+        cx.activate(true);
+        let opening = cx.open_window(options, move |w, cx| {
+            w.set_window_title(kind.title());
+            cx.new(|cx| PreferencesView::new(kind, session, w, cx))
+        });
+        cx.spawn(async move |cx| {
+            let result = opening.await;
+            cx.update_global::<Self, _>(|shell, _| {
+                *shell.preferences_slot(kind) = match result {
+                    Ok(handle) => Slot::Open(handle),
+                    Err(error) => {
+                        eprintln!("Could not open {}: {error:#}", kind.title());
+                        Slot::Closed
+                    }
+                };
+            });
+        })
+        .detach();
+    }
 }
 
 pub(crate) fn regular_options(saved: Option<(u32, u32)>, cx: &App) -> WindowOptions {
-    let (width, height) = saved.unwrap_or((510, 500));
-    let minimum = size(px(380.), px(370.));
+    window_options(saved.unwrap_or((510, 500)), size(px(380.), px(370.)), cx)
+}
+
+fn window_options(
+    (width, height): (u32, u32),
+    mut minimum: Size<Pixels>,
+    cx: &App,
+) -> WindowOptions {
     let mut initial = size(
         px(width as f32).max(minimum.width),
         px(height as f32).max(minimum.height),
@@ -262,7 +329,9 @@ pub(crate) fn regular_options(saved: Option<(u32, u32)>, cx: &App) -> WindowOpti
     if let Some(display) = cx.primary_display() {
         let area = display.visible_bounds().size;
         initial.width = initial.width.min(area.width);
-        initial.height = initial.height.min(area.height - px(36.));
+        initial.height = initial.height.min((area.height - px(36.)).max(px(1.)));
+        minimum.width = minimum.width.min(initial.width);
+        minimum.height = minimum.height.min(initial.height);
     }
     WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, initial, cx))),

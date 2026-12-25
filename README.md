@@ -1,6 +1,6 @@
 # Brook
 
-Brook is a desktop download manager for macOS, Windows and Linux. It starts in the menu bar or system tray. Click the download icon to see the queue, speed, time remaining and five recent results. **Show all downloads** opens a separate searchable history window.
+Brook is a desktop download manager for macOS, Windows and Linux. It starts in the menu bar or system tray. Click the download icon to see the queue, speed, time remaining and five recent results. **Show all downloads** opens the searchable Library.
 
 <img src="docs/brook.png" alt="Brook showing an active archive download, a paused disk image and three recent files" width="510">
 
@@ -22,26 +22,40 @@ Click the icon again, press Esc on the queue or switch to another app to hide th
 
 On Linux, Brook uses StatusNotifierItem. If clicking the icon opens a menu, choose **Show Brook**. On Wayland the compositor places the panel. If the tray is unavailable, Brook opens the same queue in a regular window.
 
+## Settings and About
+
+Open **Settings…** from the tray or **⋯** to choose a default folder and manage automatic updates for Brook and installed media tools. Changes take effect immediately. The folder applies to new downloads and leaves an existing draft alone. Choose **About Brook** or click the information icon in the queue for the installed version and a link to the [GitHub repository](https://github.com/shpaker/brook).
+
 ## Downloads
 
 Press **+** and enter an HTTP or HTTPS link. For a direct file, check the folder and choose **Download**. Expand the folder to change it or choose **Set as default**. When the type is unclear, choose **Download file** or **Analyze media**. Brook waits for your choice before contacting the site. Ordinary file downloads block HTTPS to HTTP redirects.
 
-Brook keeps one draft in memory. Hiding the panel preserves the link and folder. Opening **New Download** from history or the tray returns to that draft, even if the clipboard has changed. **Cancel**, a successful submission or quitting Brook clears it.
+Brook keeps one draft in memory. Hiding the panel preserves the link and folder. Opening **New Download** from history or the tray returns to that draft, even if the clipboard has changed. Click **×** in the top-right corner of **New download** or press Esc to discard the draft. If a media picker is open, Esc closes it first. Adding the download or quitting Brook also clears the draft.
 
 When a server supports ranges and a strong version validator, Brook downloads parts in parallel. Pausing discards unconfirmed bytes from the progress counter. **Resume** continues from verified parts after a pause or restart. If a server rejects the first range before any progress was saved, Brook can switch to one stream. If the source changed after a checkpoint or a single stream was interrupted, Brook asks before starting over.
 
-Click a completed document to open it. Programs and unknown formats are revealed in their folder. Use **⋯** for details, copying a link, cancellation or removing a history entry. Removing a completed entry keeps the file. Links can contain credentials. Brook retains links locally for resuming and copying.
+In the queue, click a completed document to open it. Programs and unknown formats are revealed in their folder. Use **⋯** for details, copying a link, cancellation or removing a history entry. Removing a completed entry keeps the file. Links can contain credentials. Brook retains links locally for resuming and copying.
 
 Use **Quit Brook** to exit. If downloads are active, **Pause all and quit** saves progress and exits. Resume manually after reopening. When the tray is unavailable, closing the regular queue window also offers **Keep downloading** to minimize it.
 
 | Action | macOS | Windows and Linux |
 | --- | --- | --- |
 | Add download | ⌘N | Ctrl+N |
+| Open Library | ⌘J | Ctrl+J |
+| Settings | ⌘, | Ctrl+, |
 | Search history | ⌘F | Ctrl+F |
 | Copy link | ⌘C | Ctrl+C |
 | Details | ⌘I | Ctrl+I |
 
 Use the arrow keys to select, Space to pause or resume, Enter to activate, Shift+F10 to open the menu and Esc to go back.
+
+### Library
+
+Choose **Show all downloads** to see downloads by status. Back and Forward revisit sidebar filters. Search by file name or site within the current filter. Press Esc to clear the search, then Esc again to close the Library.
+
+Click a row to select it. Double-click or press Enter to open a completed document or see download details. The button on the right reveals a completed file in Finder or its folder. Right-click a row or press Shift+F10 for more actions.
+
+**Clear Downloads** asks for confirmation before removing completed and canceled entries that match the current view. It keeps files on disk and preserves active, paused, interrupted and failed downloads.
 
 ### Public video and audio
 
@@ -57,7 +71,7 @@ On HTTP 429 Brook shows **Rate limited** with a countdown. Downloads from that o
 
 ### Updates
 
-Install the first version with update support manually. Release builds check GitHub for newer stable versions and download updates in the background. Open **Brook updates** to check manually or disable automatic checks. Choose **Later**, **Update and quit** or **Pause all and update**. Reopen Brook manually. Installation requires a writable application directory.
+Install the first version with update support manually. Release builds check GitHub for newer stable versions and download updates in the background. Choose **Check for Updates…** from the menu to check manually or open **Settings…** to disable automatic checks. Choose **Later**, **Update and quit** or **Pause all and update**. Reopen Brook manually. Installation requires a writable application directory.
 
 The same automatic update setting covers installed media components. You can also check them manually in **Brook updates**.
 

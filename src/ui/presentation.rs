@@ -73,6 +73,7 @@ pub(super) fn primary(d: &Download) -> (&'static str, &'static str) {
         Status::Canceled | Status::Completed if d.missing || d.status == Status::Canceled => {
             ("rotate-ccw", "Download again")
         }
+        Status::Completed if cfg!(target_os = "macos") => ("search", "Show in Finder"),
         Status::Completed => ("folder-open", "Show in folder"),
         status if status.resumable() && d.needs_restart => ("rotate-ccw", "Restart…"),
         Status::Paused | Status::Interrupted => ("play", "Resume"),
@@ -90,6 +91,16 @@ pub(super) fn wrappable(value: &str) -> String {
     use unicode_segmentation::UnicodeSegmentation;
     value.graphemes(true).collect::<Vec<_>>().join("\u{200b}")
 }
+pub(super) fn description(d: &Download, metadata: &str) -> String {
+    if d.status.queued() && d.status != Status::Queued
+        || d.status == Status::Completed && !d.missing && !d.inaccessible
+    {
+        format!("{}  ·  {metadata}", label(d))
+    } else {
+        metadata.to_owned()
+    }
+}
+
 pub(super) fn meta(d: &Download) -> String {
     let size = d.total.map(bytes).unwrap_or_else(|| "Unknown size".into());
     if verifying(d) {

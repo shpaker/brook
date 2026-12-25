@@ -1,6 +1,8 @@
 mod input;
+mod library;
 mod media_form;
 mod media_tools;
+mod preferences;
 mod presentation;
 mod render;
 mod session;
@@ -23,6 +25,10 @@ use gpui::prelude::*;
 use gpui::*;
 use input::TextInput;
 pub use input::bind;
+use library::{
+    Filter,
+    Library,
+};
 use media_form::{
     Picker,
     Stage,
@@ -47,6 +53,7 @@ enum Act {
     Add,
     History,
     AppMenu,
+    About,
     Dispatch(tray::Event),
     Dismiss,
     Browse,
@@ -62,6 +69,11 @@ enum Act {
     MediaPicker(Picker),
     MediaPick(Picker, usize),
     Clear,
+    Filter(Filter),
+    Back,
+    Forward,
+    ClearHistory,
+    ConfirmClear,
     Row(Uuid),
     Main(Uuid),
     Menu(Uuid),
@@ -88,10 +100,11 @@ enum Decision {
 }
 #[derive(Clone, Copy, PartialEq)]
 enum Sheet {
+    ClearHistory,
     Add,
     AppMenu,
     Details(Uuid),
-    Menu(Uuid, f32),
+    Menu(Uuid, Point<Pixels>),
     Confirm(Uuid, Decision),
     Quit(bool),
     Updates,
@@ -114,6 +127,8 @@ struct DownloadsView {
     panel_height: Option<Pixels>,
     requested_panel_height: Option<Pixels>,
     query: Entity<TextInput>,
+    search: String,
+    library: Library,
     list: ScrollHandle,
     message: Option<String>,
     message_id: usize,
@@ -159,8 +174,16 @@ impl DownloadsView {
             })
             .detach();
         }
-        let query = input::field("Search downloads", cx);
-        cx.observe(&query, |_, _, cx| cx.notify()).detach();
+        let query = input::search(cx);
+        cx.observe(&query, |view, field, cx| {
+            let text = field.read(cx).content.trim().to_lowercase();
+            if view.search != text {
+                view.search = text;
+                view.reset_results();
+            }
+            cx.notify();
+        })
+        .detach();
         let url = input::field("Paste a link", cx);
         let folder = input::field("Download folder", cx);
         cx.observe(&url, |view, field, cx| {
@@ -194,6 +217,8 @@ impl DownloadsView {
             panel_height: (surface == Surface::Panel).then(|| w.viewport_size().height),
             requested_panel_height: None,
             query,
+            search: String::new(),
+            library: Library::default(),
             list: ScrollHandle::new(),
             message: None,
             message_id: 0,
@@ -328,16 +353,23 @@ impl DownloadsView {
         let removed = self
             .selected
             .filter(|id| state.get(*id).is_none())
-            .and_then(|id| self.rows(cx).iter().position(|row| row.id == id));
-        self.state = state;
+            .and_then(|id| self.rows().iter().position(|row| row.id == id));
+        let previous = std::mem::replace(&mut self.state, state);
+        if self.history()
+            && self
+                .selected
+                .is_some_and(|id| self.state.get(id).is_some_and(|d| !self.matches(d)))
+        {
+            self.selected = None;
+        }
         if let Some(index) = removed {
-            let rows = self.rows(cx);
+            let rows = self.rows();
             self.selected = rows.get(index).or_else(|| rows.last()).map(|row| row.id);
         }
         if selected {
             self.selected = self.state.selection.map(|s| s.1);
             if let Some(id) = self.selected {
-                self.scroll(id, cx)
+                self.scroll(id)
             }
         }
         if notice
@@ -348,7 +380,17 @@ impl DownloadsView {
         }
         self.sync_sheet(w, cx);
         let stale = match self.sheet {
-            Some(Sheet::Menu(id, _) | Sheet::Details(id)) => self.state.get(id).is_none(),
+            Some(Sheet::Menu(id, _)) => {
+                // A live update must not replace the command under the pointer.
+                previous
+                    .get(id)
+                    .zip(self.state.get(id))
+                    .is_none_or(|(old, new)| {
+                        self.history() && !self.matches(new)
+                            || self.menu_items(old) != self.menu_items(new)
+                    })
+            }
+            Some(Sheet::Details(id)) => self.state.get(id).is_none(),
             Some(Sheet::Confirm(id, dec)) => {
                 self.state.get(id).is_none_or(|d| !decision_applies(d, dec))
             }
@@ -359,16 +401,27 @@ impl DownloadsView {
         }
         cx.notify();
     }
-    fn rows(&self, cx: &App) -> Vec<&Download> {
+    fn reset_results(&mut self) {
+        self.selected = None;
+        self.library
+            .list
+            .scroll_to_item_strict(0, ScrollStrategy::Top);
+    }
+
+    fn matches(&self, d: &Download) -> bool {
+        self.library.filter.includes(d.status)
+            && (self.search.is_empty()
+                || d.name.to_lowercase().contains(&self.search)
+                || d.domain.to_lowercase().contains(&self.search))
+    }
+
+    fn rows(&self) -> Vec<&Download> {
         if self.history() {
-            let q = self.query.read(cx).content.trim().to_lowercase();
             return self
                 .state
                 .downloads
                 .iter()
-                .filter(|d| {
-                    d.name.to_lowercase().contains(&q) || d.domain.to_lowercase().contains(&q)
-                })
+                .filter(|d| self.matches(d))
                 .collect();
         }
         self.state
@@ -377,11 +430,13 @@ impl DownloadsView {
             .chain(self.state.recent())
             .collect()
     }
-    fn scroll(&self, id: Uuid, cx: &App) {
-        let rows = self.rows(cx);
+    fn scroll(&self, id: Uuid) {
+        let rows = self.rows();
         if let Some(index) = rows.iter().position(|d| d.id == id) {
             if self.history() {
-                self.list.scroll_to_item(index)
+                self.library
+                    .list
+                    .scroll_to_item(index, ScrollStrategy::Nearest)
             } else {
                 let groups =
                     1 + usize::from(rows[0].status.queued() && !rows[index].status.queued());
@@ -420,6 +475,7 @@ impl DownloadsView {
         });
     }
     fn dismiss(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.library.pending_clear.clear();
         if matches!(
             self.sheet,
             Some(Sheet::Add | Sheet::Updates | Sheet::Quit(_))
@@ -435,14 +491,12 @@ impl DownloadsView {
 
     fn close(&mut self, w: &mut Window, cx: &mut Context<Self>) -> bool {
         self.save_draft(false, cx);
-        if self.surface != Surface::Panel {
+        if self.surface == Surface::Main {
             let size = w.viewport_size();
             self.send(
                 Command::WindowSize(f32::from(size.width) as u32, f32::from(size.height) as u32),
                 cx,
             );
-        }
-        if self.surface == Surface::Main {
             self.session.update(cx, |s, cx| s.request_quit(false, cx));
             return false;
         }
@@ -457,6 +511,7 @@ impl DownloadsView {
         match a {
             Add => shell::dispatch(tray::Event::Add, cx),
             History => shell::dispatch(tray::Event::History, cx),
+            About => shell::dispatch(tray::Event::About, cx),
             AppMenu => {
                 self.sheet = Some(Sheet::AppMenu);
                 self.focus_modal(w, cx);
@@ -464,6 +519,28 @@ impl DownloadsView {
             Dispatch(event) => {
                 self.dismiss(w, cx);
                 shell::dispatch(event, cx);
+            }
+            Filter(_) | Back | Forward if self.history() => {
+                self.library.navigate(a);
+                self.reset_results();
+                self.focus.focus(w, cx);
+            }
+            ClearHistory if self.history() && self.sheet.is_none() => {
+                self.library.pending_clear = self
+                    .rows()
+                    .into_iter()
+                    .filter(|d| d.can_clear_history())
+                    .map(|d| d.id)
+                    .collect();
+                if !self.library.pending_clear.is_empty() {
+                    self.sheet = Some(Sheet::ClearHistory);
+                    self.focus_modal(w, cx);
+                }
+            }
+            ConfirmClear if self.sheet == Some(Sheet::ClearHistory) => {
+                let ids = std::mem::take(&mut self.library.pending_clear);
+                self.dismiss(w, cx);
+                self.send(Command::ClearHistory(ids), cx);
             }
             Clear => {
                 self.query.update(cx, |q, cx| q.set(String::new(), w, cx));
@@ -541,7 +618,7 @@ impl DownloadsView {
                     cx.notify();
                     true
                 });
-                if changed && let MediaPick(picker, _) = a {
+                if changed && let MediaPick(picker, _) | MediaPicker(picker) = a {
                     match picker {
                         Picker::Quality => &self.quality_action,
                         Picker::Variant => &self.variant_action,
@@ -551,7 +628,12 @@ impl DownloadsView {
             }
             Menu(id) => {
                 self.selected = Some(id);
-                self.sheet = Some(Sheet::Menu(id, y));
+                let x = if self.history() {
+                    w.mouse_position().x.max(px(160.))
+                } else {
+                    w.viewport_size().width
+                };
+                self.sheet = Some(Sheet::Menu(id, point(x, px(y))));
                 self.focus.focus(w, cx);
             }
             Details(id) => {
@@ -687,12 +769,11 @@ impl DownloadsView {
             }
             ToggleUpdates if self.sheet == Some(Sheet::Updates) => {
                 let enabled = !self.session.read(cx).automatic;
-                if update::set_automatic(enabled).is_ok() {
-                    self.session.update(cx, |s, cx| {
-                        s.automatic = enabled;
-                        cx.notify();
-                    });
-                } else {
+                if self
+                    .session
+                    .update(cx, |s, cx| s.set_automatic(enabled, cx))
+                    .is_err()
+                {
                     self.toast("Could not save update preferences", cx)
                 }
             }
@@ -752,11 +833,28 @@ impl DownloadsView {
                 cx.stop_propagation();
                 return;
             }
+            "up" | "down" if matches!(self.sheet, Some(Sheet::Menu(..) | Sheet::AppMenu)) => {
+                if k == "up" {
+                    w.focus_prev(cx)
+                } else {
+                    w.focus_next(cx)
+                }
+                if !self.modal.contains_focused(w, cx) {
+                    self.modal.focus(w, cx);
+                    w.focus_next(cx);
+                }
+                cx.stop_propagation();
+                return;
+            }
             "escape"
-                if self.surface == Surface::Panel
-                    && matches!(self.sheet, None | Some(Sheet::Add)) =>
+                if self.sheet == Some(Sheet::Add)
+                    && let Some(Stage::Ready(options)) =
+                        self.session.read(cx).draft.as_ref().map(|d| &d.media)
+                    && let Some(picker) = options.picker =>
             {
-                self.save_draft(false, cx);
+                Act::MediaPicker(picker)
+            }
+            "escape" if self.surface == Surface::Panel && self.sheet.is_none() => {
                 w.remove_window();
                 return;
             }
@@ -797,8 +895,9 @@ impl DownloadsView {
                 }
             }
             _ if self.sheet.is_some() => return,
+            "up" | "down" if editing && self.query.read(cx).composing() => return,
             "up" | "down" => {
-                let rows = self.rows(cx);
+                let rows = self.rows();
                 if rows.is_empty() {
                     return;
                 }
@@ -811,14 +910,18 @@ impl DownloadsView {
                 let id = rows[n].id;
                 self.selected = Some(id);
                 self.focus.focus(w, cx);
-                self.scroll(id, cx);
+                self.scroll(id);
                 cx.notify();
                 cx.stop_propagation();
                 return;
             }
             _ if editing => return,
+            "enter" | "space" if !self.focus.is_focused(w) => return,
             _ => {
                 let Some(id) = self.selected else { return };
+                if !self.rows().iter().any(|d| d.id == id) {
+                    return;
+                }
                 match k {
                     "enter" => Act::Row(id),
                     "space" if self.state.get(id).is_some_and(|d| d.status.queued()) => {

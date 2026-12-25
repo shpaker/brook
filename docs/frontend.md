@@ -1,6 +1,6 @@
 # Desktop frontend
 
-Brook has one download queue. The tray panel and the regular window are two ways to display it. A separate history window can stay open alongside either one. Closing a view releases its GPUI resources. The application session keeps transfers running even when there are no windows.
+Brook has one download queue. The tray panel and the regular window are two ways to display it. The Library, Settings and About windows can stay open alongside either one. Closing a view releases its GPUI resources. The application session keeps transfers running even when there are no windows.
 
 ## Ownership
 
@@ -11,16 +11,20 @@ App
     ├── Session ◄── snapshots ── DownloadManager
     │           └── commands ───► DownloadManager
     ├── Queue slot     ── DownloadsView (Panel or Main) ──┐
-    └── History slot   ── DownloadsView (History) ────────┴── observe the same Session
+    ├── History slot   ── DownloadsView (History) ────────┴── observe the same Session
+    ├── Settings slot  ── PreferencesView (Settings)
+    └── About slot     ── PreferencesView (About)
 ```
 
 | Module | Responsibility |
 | --- | --- |
 | [main.rs](../src/main.rs) | Start GPUI in explicit quit mode, bind application shortcuts and show a startup error if the profile cannot open. |
-| [shell.rs](../src/ui/shell.rs) | Own the tray, the session entity and two window slots. Route application actions, position the panel and switch to a regular window if needed. |
+| [shell.rs](../src/ui/shell.rs) | Own the tray, the session entity and four window slots. Route application actions, position the panel and switch to a regular window if needed. |
 | [session.rs](../src/ui/session.rs) | Own the manager, one snapshot subscription, the queue summary, one draft, update state and exit coordination. |
 | [ui.rs](../src/ui.rs) | Handle input and row actions. Each view owns its selection, scroll position, focus, search query and local menus. |
 | [render.rs](../src/ui/render.rs) and [input.rs](../src/ui/input.rs) | Draw shared controls, rows, menus and sheets. Keep GPUI text fields and cursor state in their window. |
+| [library.rs](../src/ui/library.rs) and [render/library.rs](../src/ui/render/library.rs) | Filter downloads by status, navigate between filters and draw visible rows in a uniform list. |
+| [preferences.rs](../src/ui/preferences.rs) | Present the default folder, update preferences, current version and repository link in dedicated windows. |
 | [presentation.rs](../src/ui/presentation.rs) | Derive the tray status and header speed from the same snapshot. Format row labels, sizes, dates and progress. |
 | [tray.rs](../src/ui/tray.rs) | Define events, menu commands, status and icon artwork shared by both adapters. |
 | [desktop.rs](../src/desktop.rs) and [update.rs](../src/ui/update.rs) | Open or reveal files, supply assets and handle platform-specific update operations. |
@@ -33,9 +37,19 @@ A tray click, a menu choice or a shortcut enters the shell through the same even
 | --- | --- | --- |
 | Panel | Compact queue and five recent results | Hide the panel and keep the session. Losing focus also hides it, except during folder selection. |
 | Main | The same queue in a regular, resizable window | Request a safe exit. Offer to minimize while downloading so the queue stays accessible without a tray. |
-| History | Searchable list of all downloads | Release this window only. |
+| Library | Searchable history with status filters | Release this window only. Keep the saved Main dimensions. |
+| Settings | Default folder and update controls | Keep saved preferences and any open draft. |
+| About Brook | Version and repository link | Release this window only. |
 
 The [macOS and Windows adapter](../src/ui/tray/native.rs) converts the tray icon position to logical coordinates on its display. The shell fits the panel to the visible area and centers it when the host supplies no anchor. The [Linux adapter](../src/ui/tray/linux.rs) registers a StatusNotifierItem on a worker thread. Wayland controls final placement. Missing or timed-out registration, lost tray service or a panel creation error opens Main with the existing session.
+
+## Library and settings
+
+The [Firefox Downloads Library](https://support.mozilla.org/en-US/kb/where-find-and-manage-downloaded-files-firefox) provides the interaction model. Brook uses its sidebar for transfer states. Search and status changes invalidate hidden selections. The list draws only the visible rows. Back and Forward keep the query while changing the status filter.
+
+**Clear Downloads** captures the IDs of matching completed and canceled downloads before showing the count. The manager rechecks those IDs and excludes unsaved jobs and partial files. It removes the eligible records in one SQLite transaction before changing the snapshot. No downloaded files are deleted. Individual removals that could discard progress still require their own confirmation.
+
+Following the [macOS settings guidelines](https://developer.apple.com/design/human-interface-guidelines/settings), Settings opens from the application menu or Command-Comma. Choosing a folder submits SetFolder through the manager. This window has its own picker and error state. About links to the repository in the default browser.
 
 ## Shared state and local interaction
 
@@ -55,8 +69,24 @@ Before deciding whether to quit, the session locks new actions and calls `flush_
 
 The same automatic update setting controls Brook and installed media tools. The session installs and updates the tools in the background. The update dialog can also check the installed tools on demand.
 
+## Interface review and regression checks
+
+Use [WCAG 2.2](https://www.w3.org/TR/WCAG22/) as a reference for contrast, keyboard focus and control size. Check both appearances, a narrow window and a long file name.
+
+| Area | Regression to check |
+| --- | --- |
+| Tray and queue | Open the menu with the keyboard. Move between commands with the arrows. The information icon opens About and an available update has its own action. |
+| New download and media | The **×** button and Esc clear the draft. Back returns to the address. Tab to an option in the quality or format picker. Esc returns focus to the picker and a second Esc clears the draft. Hiding the tray panel keeps the draft. |
+| Library | Select a row, search for a different file and move focus out of the field. The hidden file must never respond to a shortcut. Open the menu of an active item, then pause it from the queue. The menu must close when its actions change. Clear a filtered result and verify that the other records and all files remain. |
+| Keyboard and accessibility | Press Space and Enter on the automatic update switch. Each press must toggle it once. Activate a missing file in the Library with a screen reader and verify that Details opens. |
+| Details and confirmation | Read long paths at the minimum width. Check the status appears once and destructive buttons have legible white labels in both themes. |
+| Settings and About | Reopen both windows twice. Cancel folder selection, then save a valid change and restart. Check that the same preferences appear and the version matches the installed build. |
+| Updates and quit | Check the automatic update setting across windows. Cancel a quit prompt and verify the active queue and open draft remain available. |
+
 ## Extending the frontend
 
 Add a cross-window action to the shell event path. Put shared state in the session and window-local interaction in the view. Add queue behavior to the manager and expose it through commands and snapshots. Keep platform callbacks independent of download logic.
 
 For manual checks, use a temporary `BROOK_APP_DIR`, a separate download directory and a local HTTP fixture. Open history twice, return to a draft after hiding the panel, remove a row while its menu is open in the other window, and quit immediately after Resume. Verify that a download completes byte for byte with every window closed. Repeat startup without a tray and verify the queue remains reachable.
+
+Check the top-right **×** button in **New download** with an empty field, an invalid address, a file link, a media link and an unknown link. For the media case, copy a local `.m3u8` URL before opening the form and expand the folder control. Clear the clipboard before clicking **×**. Verify that the queue stays unchanged and reopening the form shows an empty field.

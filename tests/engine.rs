@@ -188,6 +188,34 @@ async fn form_errors_are_addressed_and_dropped_receivers_do_not_cancel_commands(
 }
 
 #[tokio::test]
+async fn rejected_folder_change_stays_rejected_after_saving_window_size() {
+    let root = profile();
+    let original = tempdir().unwrap();
+    let rejected = tempdir().unwrap();
+    let m = DownloadManager::open_in(root.path()).unwrap();
+    let set_folder = |path: &Path| m.send_form(Command::SetFolder(path.into())).unwrap();
+    set_folder(original.path()).await.unwrap().unwrap();
+    let db = rusqlite::Connection::open(root.path().join("brook.db")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER reject_settings BEFORE INSERT ON settings
+        BEGIN SELECT RAISE(FAIL, 'disk full'); END;",
+    )
+    .unwrap();
+    let error = set_folder(rejected.path()).await.unwrap().unwrap_err();
+    assert!(error.to_string().contains("disk full"));
+    let expected = original.path().canonicalize().unwrap();
+    assert_eq!(m.updates.borrow().folder, expected);
+
+    db.execute_batch("DROP TRIGGER reject_settings").unwrap();
+    m.send(Command::WindowSize(530, 410)).unwrap();
+    m.flush_commands().unwrap().await.unwrap();
+    drop(m);
+    let reopened = DownloadManager::open_in(root.path()).unwrap();
+    assert_eq!(reopened.updates.borrow().window, Some((530, 410)));
+    assert_eq!(reopened.updates.borrow().folder, expected);
+}
+
+#[tokio::test]
 async fn parallel_pause_restart_and_short_tail() {
     let root = profile();
     let path = root.path();
@@ -307,6 +335,72 @@ async fn full_response_never_overwrites_or_appends() {
     assert_eq!(fs::read(d.path()).unwrap(), b"ABCDEF");
     assert_eq!(fs::read(path.join("name.txt")).unwrap(), b"old");
     assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn clear_history_is_atomic_and_keeps_files_and_unconfirmed_entries() {
+    let root = profile();
+    let downloads = tempdir().unwrap();
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(|request: &Request| match request.url.path() {
+            "/done" | "/later" => ResponseTemplate::new(200).set_body_bytes("saved"),
+            "/failed" => ResponseTemplate::new(404),
+            _ => ResponseTemplate::new(200).set_delay(Duration::from_secs(30)),
+        })
+        .mount(&server)
+        .await;
+    let mut m = DownloadManager::open_in(root.path()).unwrap();
+    let submit = |name: &str, m: &DownloadManager| {
+        add(m, downloads.path(), &format!("{}/{name}", server.uri()))
+    };
+    submit("done", &m);
+    let done = wait(&mut m, |d| d.status == Status::Completed).await;
+    submit("failed", &m);
+    let failed = wait(&mut m, |d| d.status == Status::Failed).await;
+    submit("cancel", &m);
+    let cancel = wait(&mut m, |d| d.status.busy()).await;
+    m.send(Command::Cancel(cancel.id)).unwrap();
+    wait(&mut m, |d| d.status == Status::Canceled).await;
+    submit("pause", &m);
+    let paused = wait(&mut m, |d| d.status.busy()).await;
+    m.send(Command::Pause(paused.id)).unwrap();
+    wait(&mut m, |d| d.status == Status::Paused).await;
+    submit("active", &m);
+    let active = wait(&mut m, |d| d.status.busy()).await;
+    let mut ids: Vec<_> = m.updates.borrow().downloads.iter().map(|d| d.id).collect();
+    ids.extend([done.id, brook::Uuid::new_v4()]);
+    submit("later", &m);
+    let later = wait(&mut m, |d| d.id != done.id && d.status == Status::Completed).await;
+
+    let db = rusqlite::Connection::open(root.path().join("brook.db")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER reject_second BEFORE DELETE ON downloads
+        WHEN (SELECT count(*) FROM downloads) = 5
+        BEGIN SELECT RAISE(FAIL, 'disk full'); END;",
+    )
+    .unwrap();
+    m.send(Command::ClearHistory(ids.clone())).unwrap();
+    m.flush_commands().unwrap().await.unwrap();
+    assert_eq!(m.updates.borrow().downloads.len(), 6);
+    let rows: i64 = db
+        .query_row("SELECT count(*) FROM downloads", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(rows, 6);
+    db.execute_batch("DROP TRIGGER reject_second").unwrap();
+    m.send(Command::ClearHistory(ids)).unwrap();
+    m.flush_commands().unwrap().await.unwrap();
+    assert!(m.updates.borrow().get(active.id).unwrap().status.busy());
+    assert_eq!(m.updates.borrow().downloads.len(), 4);
+    drop(m);
+    let m = DownloadManager::open_in(root.path()).unwrap();
+    let state = m.updates.borrow();
+    assert!(state.get(done.id).is_none());
+    assert!(state.get(cancel.id).is_none());
+    assert_eq!(state.get(paused.id).unwrap().status, Status::Paused);
+    assert_eq!(state.get(failed.id).unwrap().status, Status::Failed);
+    assert_eq!(state.get(later.id).unwrap().status, Status::Completed);
+    assert_eq!(fs::read(done.path()).unwrap(), b"saved");
 }
 
 #[tokio::test]

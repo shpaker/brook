@@ -305,14 +305,16 @@ impl Db {
         Ok(part)
     }
 
-    pub fn remove(&self, job: &Job) -> Result<()> {
+    pub fn remove<'a>(&self, jobs: impl IntoIterator<Item = &'a Job>) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
-        tx.execute(
-            "DELETE FROM downloads WHERE id=?",
-            [job.view.id.to_string()],
-        )?;
-        if let Some(p) = &job.partial {
-            queue_cleanup(&tx, job.view.id, p)?;
+        {
+            let mut delete = tx.prepare("DELETE FROM downloads WHERE id=?")?;
+            for job in jobs {
+                delete.execute([job.view.id.to_string()])?;
+                if let Some(p) = &job.partial {
+                    queue_cleanup(&tx, job.view.id, p)?;
+                }
+            }
         }
         tx.commit()?;
         Ok(())
