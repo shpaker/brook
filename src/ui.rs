@@ -541,7 +541,7 @@ impl DownloadsView {
                     cx.notify();
                     true
                 });
-                if changed && let MediaPick(picker, _) = a {
+                if changed && let MediaPick(picker, _) | MediaPicker(picker) = a {
                     match picker {
                         Picker::Quality => &self.quality_action,
                         Picker::Variant => &self.variant_action,
