@@ -827,6 +827,9 @@ impl DownloadsView {
                             }
                         }
                     } else {
+                        if matches!(draft.media, Stage::Address) {
+                            actions = actions.child(text_button(Act::Dismiss, "Cancel", t, cx));
+                        }
                         actions = match (&draft.media, draft.kind) {
                             (Stage::Analyze(_), _) => {
                                 actions.child(text_button(Act::CancelMedia, "Stop analysis", t, cx))
@@ -846,9 +849,9 @@ impl DownloadsView {
                                         .track_focus(&self.file_action),
                                 )
                                 .child(text_button(Act::AnalyzeMedia, "Analyze media", t, cx)),
-                            (Stage::Address, Kind::File) => actions
-                                .child(text_button(Act::Dismiss, "Cancel", t, cx))
-                                .child(blue(Act::Submit, "Download", t, cx)),
+                            (Stage::Address, Kind::File) => {
+                                actions.child(blue(Act::Submit, "Download", t, cx))
+                            }
                             _ => actions,
                         };
                     }

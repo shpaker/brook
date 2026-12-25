@@ -60,3 +60,5 @@ The same automatic update setting controls Brook and installed media tools. The 
 Add a cross-window action to the shell event path. Put shared state in the session and window-local interaction in the view. Add queue behavior to the manager and expose it through commands and snapshots. Keep platform callbacks independent of download logic.
 
 For manual checks, use a temporary `BROOK_APP_DIR`, a separate download directory and a local HTTP fixture. Open history twice, return to a draft after hiding the panel, remove a row while its menu is open in the other window, and quit immediately after Resume. Verify that a download completes byte for byte with every window closed. Repeat startup without a tray and verify the queue remains reachable.
+
+Check **Cancel** in **New download** with an empty field, an invalid address, a file link, a media link and an unknown link. For the media case, copy a local `.m3u8` URL before opening the form and expand the folder control. Clear the clipboard before clicking **Cancel**. Verify that the queue stays unchanged and reopening the form shows an empty field.
