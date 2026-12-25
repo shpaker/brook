@@ -854,11 +854,7 @@ impl DownloadsView {
             {
                 Act::MediaPicker(picker)
             }
-            "escape"
-                if self.surface == Surface::Panel
-                    && matches!(self.sheet, None | Some(Sheet::Add)) =>
-            {
-                self.save_draft(false, cx);
+            "escape" if self.surface == Surface::Panel && self.sheet.is_none() => {
                 w.remove_window();
                 return;
             }

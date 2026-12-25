@@ -30,7 +30,7 @@ Open **Settings…** from the tray or **⋯** to choose a default folder and man
 
 Press **+** and enter an HTTP or HTTPS link. For a direct file, check the folder and choose **Download**. Expand the folder to change it or choose **Set as default**. When the type is unclear, choose **Download file** or **Analyze media**. Brook waits for your choice before contacting the site. Ordinary file downloads block HTTPS to HTTP redirects.
 
-Brook keeps one draft in memory. Hiding the panel preserves the link and folder. Opening **New Download** from history or the tray returns to that draft, even if the clipboard has changed. **Cancel**, a successful submission or quitting Brook clears it.
+Brook keeps one draft in memory. Hiding the panel preserves the link and folder. Opening **New Download** from history or the tray returns to that draft, even if the clipboard has changed. Click **×** in the top-right corner of **New download** or press Esc to discard the draft. If a media picker is open, Esc closes it first. Adding the download or quitting Brook also clears the draft.
 
 When a server supports ranges and a strong version validator, Brook downloads parts in parallel. Pausing discards unconfirmed bytes from the progress counter. **Resume** continues from verified parts after a pause or restart. If a server rejects the first range before any progress was saved, Brook can switch to one stream. If the source changed after a checkpoint or a single stream was interrupted, Brook asks before starting over.
 

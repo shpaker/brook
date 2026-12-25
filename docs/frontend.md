@@ -76,7 +76,7 @@ Use [WCAG 2.2](https://www.w3.org/TR/WCAG22/) as a reference for contrast, keybo
 | Area | Regression to check |
 | --- | --- |
 | Tray and queue | Open the menu with the keyboard. Move between commands with the arrows. The information icon opens About and an available update has its own action. |
-| New download and media | Cancel clears the draft. Back returns to the address. Esc closes an expanded quality or format picker first. Hiding the tray panel keeps the draft. |
+| New download and media | The **×** button and Esc clear the draft. Back returns to the address. Esc closes an expanded quality or format picker first. Hiding the tray panel keeps the draft. |
 | Library | Select a row, search for a different file and move focus out of the field. The hidden file must never respond to a shortcut. Open the menu of an active item, then pause it from the queue. The menu must close when its actions change. Clear a filtered result and verify that the other records and all files remain. |
 | Details and confirmation | Read long paths at the minimum width. Check the status appears once and destructive buttons have legible white labels in both themes. |
 | Settings and About | Reopen both windows twice. Cancel folder selection, then save a valid change and restart. Check that the same preferences appear and the version matches the installed build. |
@@ -88,4 +88,4 @@ Add a cross-window action to the shell event path. Put shared state in the sessi
 
 For manual checks, use a temporary `BROOK_APP_DIR`, a separate download directory and a local HTTP fixture. Open history twice, return to a draft after hiding the panel, remove a row while its menu is open in the other window, and quit immediately after Resume. Verify that a download completes byte for byte with every window closed. Repeat startup without a tray and verify the queue remains reachable.
 
-Check **Cancel** in **New download** with an empty field, an invalid address, a file link, a media link and an unknown link. For the media case, copy a local `.m3u8` URL before opening the form and expand the folder control. Clear the clipboard before clicking **Cancel**. Verify that the queue stays unchanged and reopening the form shows an empty field.
+Check the top-right **×** button in **New download** with an empty field, an invalid address, a file link, a media link and an unknown link. For the media case, copy a local `.m3u8` URL before opening the form and expand the folder control. Clear the clipboard before clicking **×**. Verify that the queue stays unchanged and reopening the form shows an empty field.
