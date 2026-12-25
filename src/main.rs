@@ -6,7 +6,19 @@ use brook::DownloadManager;
 use gpui::prelude::*;
 use gpui::*;
 
-actions!(brook, [Quit, NewDownload, Close, Search, CheckUpdates]);
+actions!(
+    brook,
+    [
+        Quit,
+        NewDownload,
+        Close,
+        Search,
+        ShowDownloads,
+        OpenSettings,
+        About,
+        CheckUpdates
+    ]
+);
 
 fn main() {
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--version")) {
@@ -24,6 +36,15 @@ fn main() {
         cx.bind_keys([
             KeyBinding::new(
                 if cfg!(target_os = "macos") {
+                    "cmd-,"
+                } else {
+                    "ctrl-,"
+                },
+                OpenSettings,
+                None,
+            ),
+            KeyBinding::new(
+                if cfg!(target_os = "macos") {
                     "cmd-n"
                 } else {
                     "ctrl-n"
@@ -38,6 +59,15 @@ fn main() {
                     "ctrl-f"
                 },
                 Search,
+                None,
+            ),
+            KeyBinding::new(
+                if cfg!(target_os = "macos") {
+                    "cmd-j"
+                } else {
+                    "ctrl-j"
+                },
+                ShowDownloads,
                 None,
             ),
             KeyBinding::new(
@@ -60,9 +90,14 @@ fn main() {
             ),
         ]);
         cx.set_menus([Menu::new("Brook").items([
-            MenuItem::action("New Download", NewDownload),
-            MenuItem::action("Search Downloads", Search),
+            MenuItem::action("About Brook", About),
+            MenuItem::separator(),
+            MenuItem::action("Settings…", OpenSettings),
             MenuItem::action("Check for Updates…", CheckUpdates),
+            MenuItem::separator(),
+            MenuItem::action("New Download", NewDownload),
+            MenuItem::action("Show All Downloads", ShowDownloads),
+            MenuItem::action("Search Downloads", Search),
             MenuItem::separator(),
             MenuItem::action("Close Window", Close),
             MenuItem::action("Quit Brook", Quit),

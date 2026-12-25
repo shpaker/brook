@@ -1,6 +1,9 @@
 pub(crate) mod requests;
 
-use std::collections::HashMap;
+use std::collections::{
+    HashMap,
+    HashSet,
+};
 use std::path::PathBuf;
 use std::sync::Arc;
 mod views;
@@ -57,6 +60,8 @@ pub enum Command {
     Restart(Uuid),
     Cancel(Uuid),
     Remove(Uuid),
+    /// Only clear finished entries included in the user's confirmation.
+    ClearHistory(Vec<Uuid>),
     SetFolder(PathBuf),
     WindowSize(u32, u32),
     PauseAll,
@@ -471,6 +476,17 @@ impl Core {
                 self.folder(files::folder(&folder)?)?;
                 return Ok(None);
             }
+            ClearHistory(ids) => {
+                let confirmed: HashSet<_> = ids.into_iter().collect();
+                let clear = |job: &Job| {
+                    job.view.can_clear_history()
+                        && job.partial.is_none()
+                        && confirmed.contains(&job.view.id)
+                };
+                self.db.remove(self.jobs.iter().filter(|job| clear(job)))?;
+                self.jobs.retain(|job| !clear(job));
+                return Ok(None);
+            }
             Add {
                 url,
                 folder,
@@ -519,7 +535,7 @@ impl Core {
             }
         } else if matches!(cmd, Remove(_)) && !d.status.queued() {
             files::clean_copy(&mut self.jobs[idx])?;
-            self.db.remove(&self.jobs[idx])?;
+            self.db.remove([&self.jobs[idx]])?;
             if let Some(p) = self.jobs.remove(idx).partial {
                 self.cleanup(&p);
             }
@@ -546,8 +562,10 @@ impl Core {
         Ok(id)
     }
     fn folder(&mut self, folder: PathBuf) -> Result<()> {
-        self.settings.folder = folder.clone();
-        self.db.settings(&self.settings)?;
+        let mut settings = self.settings.clone();
+        settings.folder = folder.clone();
+        self.db.settings(&settings)?;
+        self.settings = settings;
         self.snapshot.folder = folder;
         self.notice("Default folder updated");
         Ok(())

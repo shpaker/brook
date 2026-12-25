@@ -92,6 +92,11 @@ impl Download {
         self.status != Status::Completed
             && (self.bytes > 0 || self.media.is_some() && self.needs_restart)
     }
+    pub fn can_clear_history(&self) -> bool {
+        matches!(self.status, Status::Completed | Status::Canceled)
+            && !self.unsaved
+            && !self.would_lose_progress()
+    }
     pub(crate) fn new(url: url::Url, folder: PathBuf) -> Self {
         Self {
             id: Uuid::new_v4(),

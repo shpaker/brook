@@ -1,3 +1,5 @@
+mod library;
+
 use session::MediaTask;
 
 use super::presentation::*;
@@ -5,20 +7,20 @@ use super::*;
 use crate::Close;
 
 #[derive(Clone, Copy)]
-struct Theme {
-    surface: u32,
-    face: u32,
-    text: u32,
-    muted: u32,
-    line: u32,
-    hover: u32,
-    selected: u32,
-    accent: u32,
-    blue: u32,
-    danger: u32,
+pub(super) struct Theme {
+    pub(super) surface: u32,
+    pub(super) face: u32,
+    pub(super) text: u32,
+    pub(super) muted: u32,
+    pub(super) line: u32,
+    pub(super) hover: u32,
+    pub(super) selected: u32,
+    pub(super) accent: u32,
+    pub(super) blue: u32,
+    pub(super) danger: u32,
 }
 impl Theme {
-    fn new(w: &Window) -> Self {
+    pub(super) fn new(w: &Window) -> Self {
         if matches!(
             w.appearance(),
             WindowAppearance::Dark | WindowAppearance::VibrantDark
@@ -44,7 +46,7 @@ impl Theme {
                 line: 0xe4e6eb,
                 hover: 0xf0f2f6,
                 selected: 0xe9f3ff,
-                accent: 0x086cde,
+                accent: 0x075fc3,
                 blue: 0x096ce5,
                 danger: 0xc23836,
             }
@@ -52,7 +54,7 @@ impl Theme {
     }
 }
 
-fn icon(name: &'static str, size: f32, color: u32) -> impl IntoElement {
+pub(super) fn icon(name: &'static str, size: f32, color: u32) -> impl IntoElement {
     svg()
         .path(name)
         .size(px(size))
@@ -362,6 +364,8 @@ impl DownloadsView {
         let id = d.id;
         let (glyph, tint) = desktop::icon(&d.path());
         let (action, hint) = primary(d);
+        let metadata = meta(d);
+        let accessible_name = format!("{} · {}", d.name, description(d, &metadata));
         let busy = d.status.queued();
         let name = d.name.clone();
         let percent = percent(d);
@@ -386,8 +390,8 @@ impl DownloadsView {
                     .whitespace_nowrap()
                     .overflow_hidden()
                     .text_ellipsis_middle()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_size(px(14.))
+                    .when(!self.history(), |s| s.font_weight(FontWeight::MEDIUM))
+                    .text_size(px(if self.history() { 13. } else { 14. }))
                     .child(name.clone()),
             )
             .when(busy, |v| {
@@ -408,7 +412,7 @@ impl DownloadsView {
             .flex_1()
             .flex()
             .flex_col()
-            .gap(px(5.))
+            .gap(px(if self.history() { 2. } else { 5. }))
             .child(filename)
             .when_some(percent.filter(|_| busy), |v, p| {
                 v.child(bar(p, t, d.status == Status::Downloading))
@@ -418,15 +422,14 @@ impl DownloadsView {
                     .text_size(px(12.))
                     .truncate()
                     .text_color(rgb(if warning { t.danger } else { t.muted }))
-                    .child(meta(d)),
+                    .child(metadata),
             );
         let mut row = div()
             .id(SharedString::from(id.to_string()))
             .flex()
             .items_center()
-            .rounded_lg()
-            .px_2()
-            .py(px(9.))
+            .when(self.history(), |s| s.w_full().h(px(60.)).px_3())
+            .when(!self.history(), |s| s.rounded_lg().px_2().py(px(9.)))
             .gap_1()
             .when(selected, |s| s.bg(rgb(t.selected)))
             .hover(move |s| s.bg(rgb(if selected { t.selected } else { t.hover })))
@@ -440,12 +443,14 @@ impl DownloadsView {
                 div()
                     .id("file")
                     .role(Role::Button)
-                    .aria_label(SharedString::from(name.clone()))
+                    .aria_label(SharedString::from(accessible_name))
+                    .aria_selected(selected)
                     .flex_1()
                     .min_w_0()
                     .flex()
                     .gap_3()
-                    .cursor_pointer()
+                    .when(!self.history(), |s| s.cursor_pointer())
+                    .when(self.history(), |s| s.h_full())
                     .items_center()
                     .px_1()
                     .child(
@@ -459,15 +464,30 @@ impl DownloadsView {
                     )
                     .child(contents)
                     .tooltip(move |_, cx| cx.new(|_| Tip(name.clone())).into())
-                    .on_click(cx.listener(move |s, _, w, cx| s.act(Act::Row(id), 0., w, cx))),
+                    .on_click(cx.listener(move |s, e: &ClickEvent, w, cx| {
+                        if s.history() && e.click_count() == 1 {
+                            s.selected = Some(id);
+                            s.focus.focus(w, cx);
+                            cx.notify();
+                        } else {
+                            s.act(Act::Row(id), 0., w, cx);
+                        }
+                    })),
             );
         if d.status != Status::Pausing {
             row = row.child(tool(Act::Main(id), action, hint, t, cx))
         }
-        row.child(tool(Act::Menu(id), "ellipsis", "More actions", t, cx))
+        if self.history() {
+            row
+        } else {
+            row.child(tool(Act::Menu(id), "ellipsis", "More actions", t, cx))
+        }
     }
     fn content(&self, t: Theme, cx: &mut Context<Self>) -> Div {
-        let mut header = div()
+        if self.history() {
+            return self.library(t, cx);
+        }
+        let header = div()
             .id("header")
             .flex()
             .items_center()
@@ -477,9 +497,8 @@ impl DownloadsView {
             .px(px(16.))
             .border_b_1()
             .border_color(rgb(t.line))
-            .bg(rgb(t.face));
-        if !self.history() {
-            header = header.child(
+            .bg(rgb(t.face))
+            .child(
                 div()
                     .size(px(26.))
                     .rounded(px(7.))
@@ -488,15 +507,13 @@ impl DownloadsView {
                     .items_center()
                     .justify_center()
                     .child(icon("download", 18., 0xffffff)),
-            );
-        }
-        header = header
+            )
             .child(
                 div()
                     .flex_1()
                     .text_size(px(16.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(if self.history() { "History" } else { "Brook" }),
+                    .child("Brook"),
             )
             .when_some(self.session.read(cx).summary.speed(), |header, speed| {
                 header.child(
@@ -510,33 +527,23 @@ impl DownloadsView {
                 if matches!(self.session.read(cx).update, Update::Ready(_)) {
                     blue(Act::Updates, "Update", t, cx)
                 } else {
-                    tool(Act::Updates, "info", "Brook updates", t, cx)
+                    tool(Act::About, "info", "About Brook", t, cx)
                 },
             )
             .child(tool(Act::Add, "plus", "New download", t, cx))
             .child(tool(Act::AppMenu, "ellipsis", "Brook menu", t, cx));
         let mut base = div().size_full().flex().flex_col().child(header);
-        if self.history() {
-            base = base.child(div().flex_none().px_4().pt_3().child(self.query.clone()));
-        }
         let mut entries = Vec::new();
-        if self.history() {
-            for d in self.rows(cx) {
-                entries.push(self.row(d, t, cx).into_any_element())
-            }
-        } else {
-            let queue: Vec<_> = self.state.downloads.queued().collect();
-            for (name, items) in [("Queue", queue), ("Recent", self.state.recent())] {
-                if !items.is_empty() {
-                    entries.push(group(name, items.len(), t).into_any_element());
-                    for d in items {
-                        entries.push(self.row(d, t, cx).into_any_element())
-                    }
+        let queue: Vec<_> = self.state.downloads.queued().collect();
+        for (name, items) in [("Queue", queue), ("Recent", self.state.recent())] {
+            if !items.is_empty() {
+                entries.push(group(name, items.len(), t).into_any_element());
+                for d in items {
+                    entries.push(self.row(d, t, cx).into_any_element())
                 }
             }
         }
         if entries.is_empty() {
-            let no_match = self.history() && !self.query.read(cx).content.is_empty();
             base = base.child(
                 div()
                     .flex_1()
@@ -553,32 +560,20 @@ impl DownloadsView {
                             .justify_center()
                             .rounded_full()
                             .bg(rgb(t.selected))
-                            .child(icon(
-                                if no_match { "search" } else { "download" },
-                                27.,
-                                t.accent,
-                            )),
+                            .child(icon("download", 27., t.accent)),
                     )
                     .child(
                         div()
                             .text_size(px(16.))
                             .font_weight(FontWeight::MEDIUM)
-                            .child(if no_match {
-                                "No matching downloads"
-                            } else {
-                                "No downloads yet"
-                            }),
+                            .child("No downloads yet"),
                     )
-                    .child(if no_match {
-                        text_button(Act::Clear, "Clear search", t, cx)
-                    } else {
-                        blue(Act::Add, "New download", t, cx)
-                    }),
+                    .child(blue(Act::Add, "New download", t, cx)),
             );
         } else {
             base = base.child(
                 div()
-                    .id(if self.history() { "history" } else { "queue" })
+                    .id("queue")
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
@@ -587,32 +582,30 @@ impl DownloadsView {
                     .children(entries),
             );
         }
-        if !self.history() {
-            base = base.child(
-                div()
-                    .flex_none()
-                    .border_t_1()
-                    .border_color(rgb(t.line))
-                    .bg(rgb(t.face))
-                    .child(
-                        button(Act::History, "Show all downloads", t, cx)
-                            .w_full()
-                            .h(px(42.))
-                            .text_color(rgb(t.accent))
-                            .child("Show all downloads"),
-                    ),
-            );
-        }
-        base
+        base.child(
+            div()
+                .flex_none()
+                .border_t_1()
+                .border_color(rgb(t.line))
+                .bg(rgb(t.face))
+                .child(
+                    button(Act::History, "Show all downloads", t, cx)
+                        .w_full()
+                        .h(px(42.))
+                        .text_color(rgb(t.accent))
+                        .child("Show all downloads"),
+                ),
+        )
     }
-    fn menu_box(&self, top: f32, title: String, t: Theme) -> Stateful<Div> {
+    fn menu_box(&self, top: f32, title: String, w: &Window, t: Theme) -> Stateful<Div> {
         div()
             .id("options")
             .track_focus(&self.modal)
             .tab_group()
             .absolute()
             .top(px(top))
-            .right(px(14.))
+            .max_h(w.viewport_size().height - px(top + 6.))
+            .overflow_y_scroll()
             .w(px(220.))
             .rounded_lg()
             .shadow_lg()
@@ -632,8 +625,16 @@ impl DownloadsView {
             )
     }
 
-    fn app_menu(&self, t: Theme, cx: &mut Context<Self>) -> Stateful<Div> {
-        let mut menu = self.menu_box(44., self.session.read(cx).summary.status().text, t);
+    fn app_menu(&self, w: &Window, t: Theme, cx: &mut Context<Self>) -> Stateful<Div> {
+        let mut menu = self
+            .menu_box(
+                if self.history() { 38. } else { 44. },
+                self.session.read(cx).summary.status().text,
+                w,
+                t,
+            )
+            .when(self.history(), |m| m.left(px(100.)))
+            .when(!self.history(), |m| m.right(px(14.)));
         for &(event, title) in tray::MENU {
             menu = menu.child(
                 button(Act::Dispatch(event), title, t, cx)
@@ -646,21 +647,24 @@ impl DownloadsView {
         menu.on_mouse_down_out(cx.listener(|s, _, w, cx| s.dismiss(w, cx)))
     }
 
-    fn menu(
-        &self,
-        d: &Download,
-        y: f32,
-        w: &Window,
-        t: Theme,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
+    pub(super) fn menu_items(&self, d: &Download) -> Vec<(Act, &'static str, &'static str)> {
         let id = d.id;
         let cancel = d.status.queued();
-        let top = (y + 15.)
-            .min(f32::from(w.viewport_size().height) - 150.)
-            .max(5.);
-        let mut menu = self.menu_box(top, d.name.clone(), t);
-        for (act, title, glyph) in [
+        let open = d.status == Status::Completed
+            && !d.missing
+            && !d.inaccessible
+            && desktop::openable_type(&d.path());
+        let mut items = Vec::new();
+        if self.history() {
+            if open {
+                items.push((Act::Row(id), "Open", "file"));
+            }
+            if d.status != Status::Pausing {
+                let (glyph, title) = primary(d);
+                items.push((Act::Main(id), title, glyph));
+            }
+        }
+        items.extend([
             (Act::Details(id), "Download details", "info"),
             (Act::Copy(id), "Copy download link", "copy"),
             (
@@ -672,7 +676,30 @@ impl DownloadsView {
                 },
                 if cancel { "x" } else { "trash-2" },
             ),
-        ] {
+        ]);
+        items
+    }
+
+    fn menu(
+        &self,
+        d: &Download,
+        position: Point<Pixels>,
+        w: &Window,
+        t: Theme,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let id = d.id;
+        let items = self.menu_items(d);
+        let height = 50. + 32. * items.len() as f32;
+        let top = f32::from(position.y)
+            .min(f32::from(w.viewport_size().height) - height)
+            .max(5.);
+        let left = position
+            .x
+            .min(w.viewport_size().width - px(228.))
+            .max(px(5.));
+        let mut menu = self.menu_box(top, d.name.clone(), w, t).left(left);
+        for (act, title, glyph) in items {
             let color = if act == Act::Delete(id) {
                 t.danger
             } else {
@@ -803,12 +830,15 @@ impl DownloadsView {
                     if exiting || draft.submitting {
                         actions = actions.child("Saving…");
                     } else if media_install {
-                        actions = actions.child(text_button(Act::CancelMedia, "Back", t, cx));
+                        actions = actions
+                            .child(text_button(Act::Dismiss, "Cancel", t, cx))
+                            .child(text_button(Act::CancelMedia, "Back", t, cx));
                         match session.media_task {
                             Some(MediaTask::Checking) => {
                                 actions = actions.child("Checking media tools…")
                             }
                             Some(MediaTask::Installing) => {
+                                body = body.child("Media tools will finish installing even if you cancel this download.");
                                 actions = actions.child("Installing media tools…")
                             }
                             Some(MediaTask::Updating) => {
@@ -827,15 +857,18 @@ impl DownloadsView {
                             }
                         }
                     } else {
+                        if matches!(draft.media, Stage::Address) {
+                            actions = actions.child(text_button(Act::Dismiss, "Cancel", t, cx));
+                        }
                         actions = match (&draft.media, draft.kind) {
-                            (Stage::Analyze(_), _) => {
-                                actions.child(text_button(Act::CancelMedia, "Stop analysis", t, cx))
-                            }
-                            (Stage::Ready(_), _) => actions
-                                .child(text_button(Act::CancelMedia, "Back", t, cx))
-                                .child(blue(Act::SubmitMedia, "Download", t, cx)),
-                            (Stage::Replay(_), _) => actions
+                            (Stage::Analyze(_), _) => actions
                                 .child(text_button(Act::Dismiss, "Cancel", t, cx))
+                                .child(text_button(Act::CancelMedia, "Stop analysis", t, cx)),
+                            (Stage::Ready(_) | Stage::Replay(_), _) => actions
+                                .child(text_button(Act::Dismiss, "Cancel", t, cx))
+                                .when(media_ready, |a| {
+                                    a.child(text_button(Act::CancelMedia, "Back", t, cx))
+                                })
                                 .child(blue(Act::SubmitMedia, "Download", t, cx)),
                             (Stage::Address, Kind::Media) => actions
                                 .child(text_button(Act::Submit, "Download file", t, cx))
@@ -846,9 +879,9 @@ impl DownloadsView {
                                         .track_focus(&self.file_action),
                                 )
                                 .child(text_button(Act::AnalyzeMedia, "Analyze media", t, cx)),
-                            (Stage::Address, Kind::File) => actions
-                                .child(text_button(Act::Dismiss, "Cancel", t, cx))
-                                .child(blue(Act::Submit, "Download", t, cx)),
+                            (Stage::Address, Kind::File) => {
+                                actions.child(blue(Act::Submit, "Download", t, cx))
+                            }
                             _ => actions,
                         };
                     }
@@ -864,7 +897,7 @@ impl DownloadsView {
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child(wrappable(&d.name)),
                         )
-                        .child(format!("{}  ·  {}", label(d), meta(d)));
+                        .child(description(d, &meta(d)));
                     if let Some(percent) = percent(d) {
                         body = body.child(bar(percent, t, d.status == Status::Downloading))
                     }
@@ -964,6 +997,17 @@ impl DownloadsView {
                 }
                 "Download details"
             }
+            Sheet::ClearHistory => {
+                let count = self.library.pending_clear.len();
+                let noun = if count == 1 { "entry" } else { "entries" };
+                body = body.child(format!(
+                    "Remove {count} completed or canceled {noun} from history? Only matching entries will be removed. Files on disk and unfinished downloads will be kept."
+                ));
+                actions = actions
+                    .child(text_button(Act::Dismiss, "Cancel", t, cx))
+                    .child(blue(Act::ConfirmClear, "Clear Downloads", t, cx).bg(rgb(0xba302e)));
+                "Clear downloads?"
+            }
             Sheet::Confirm(id, dec) => {
                 let (title, keep, confirm, description) = match dec {
                     Decision::Pause => (
@@ -992,12 +1036,12 @@ impl DownloadsView {
                     ),
                 };
                 if let Some(d) = self.state.get(id) {
-                    body = body.child(format!("{} · {}", d.name, bytes(d.bytes)))
+                    body = body.child(format!("{} · {}", wrappable(&d.name), bytes(d.bytes)))
                 }
                 body = body.child(description);
                 actions = actions
                     .child(text_button(Act::Dismiss, keep, t, cx))
-                    .child(blue(Act::Confirm(id, dec), confirm, t, cx).bg(rgb(t.danger)));
+                    .child(blue(Act::Confirm(id, dec), confirm, t, cx).bg(rgb(0xba302e)));
                 title
             }
             Sheet::Updates => {
@@ -1146,6 +1190,8 @@ impl DownloadsView {
         let available = f32::from(w.viewport_size().width) - 26.;
         div()
             .id("sheet")
+            .role(Role::Dialog)
+            .aria_label(title)
             .track_focus(&self.modal)
             .tab_group()
             .occlude()
@@ -1207,7 +1253,7 @@ impl Render for DownloadsView {
                 .justify_center()
                 .occlude();
             if sheet == Sheet::AppMenu {
-                overlay = overlay.child(self.app_menu(t, cx));
+                overlay = overlay.child(self.app_menu(w, t, cx));
             } else if let Sheet::Menu(id, y) = sheet {
                 if let Some(d) = self.state.get(id) {
                     overlay = overlay.child(self.menu(d, y, w, t, cx))
@@ -1230,6 +1276,9 @@ impl Render for DownloadsView {
                     .justify_center()
                     .child(
                         div()
+                            .id("notification")
+                            .role(Role::Status)
+                            .aria_label(SharedString::from(msg.clone()))
                             .max_w(relative(0.94))
                             .rounded_lg()
                             .shadow_md()

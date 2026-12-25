@@ -68,6 +68,7 @@ pub(super) struct TextInput {
     pub(super) content: SharedString,
     pub(super) pastes: usize,
     placeholder: SharedString,
+    search: bool,
     selected_range: Range<usize>,
     selection_reversed: bool,
     marked_range: Option<Range<usize>>,
@@ -545,7 +546,10 @@ impl Element for TextElement {
         let style = window.text_style();
 
         let (display_text, text_color) = if content.is_empty() {
-            (input.placeholder.clone(), style.color.opacity(0.55))
+            (
+                input.placeholder.clone(),
+                rgb(super::render::Theme::new(window).muted).into(),
+            )
         } else {
             (content, style.color)
         };
@@ -678,7 +682,9 @@ impl Element for TextElement {
 }
 
 impl Render for TextInput {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = super::render::Theme::new(window);
+        let line = if self.search { 20. } else { 30. };
         div()
             .flex()
             .id("input")
@@ -690,8 +696,9 @@ impl Render for TextInput {
             .overflow_hidden()
             .rounded_md()
             .border_1()
-            .border_color(rgba(0x85889765))
-            .focus(|s| s.border_color(rgb(0x0875e1)))
+            .text_color(rgb(t.text))
+            .border_color(rgb(t.muted))
+            .focus(move |s| s.border_color(rgb(t.accent)))
             .cursor(CursorStyle::IBeam)
             .on_action(cx.listener(Self::backspace))
             .on_action(cx.listener(Self::delete))
@@ -710,13 +717,21 @@ impl Render for TextInput {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
-            .bg(rgba(0x8387940b))
-            .line_height(px(30.))
-            .text_size(px(14.))
+            .bg(rgb(t.surface))
+            .items_center()
+            .line_height(px(line))
+            .text_size(px(if self.search { 13. } else { 14. }))
+            .when(self.search, |input| {
+                input
+                    .pl_2()
+                    .pr(px(28.))
+                    .child(super::render::icon("search", 14., t.muted))
+            })
             .child(
                 div()
-                    .h(px(30. + 4. * 2.))
-                    .w_full()
+                    .h(px(line + 8.))
+                    .min_w_0()
+                    .flex_1()
                     .p(px(4.))
                     .overflow_hidden()
                     .child(TextElement { input: cx.entity() }),
@@ -755,7 +770,16 @@ pub fn bind(cx: &mut App) {
     ]);
 }
 pub(super) fn field(label: &'static str, cx: &mut App) -> Entity<TextInput> {
+    new_field(label, false, cx)
+}
+
+pub(super) fn search(cx: &mut App) -> Entity<TextInput> {
+    new_field("Search Downloads", true, cx)
+}
+
+fn new_field(label: &'static str, search: bool, cx: &mut App) -> Entity<TextInput> {
     cx.new(|cx| TextInput {
+        search,
         focus_handle: cx.focus_handle().tab_stop(true),
         content: "".into(),
         pastes: 0,

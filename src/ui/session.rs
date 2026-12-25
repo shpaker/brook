@@ -207,6 +207,18 @@ impl Session {
         self.engine().send(command)
     }
 
+    pub fn submit_form(
+        &self,
+        command: Command,
+    ) -> impl Future<Output = anyhow::Result<Option<Uuid>>> + use<> {
+        let reply = self.engine().send_form(command);
+        async move {
+            reply?
+                .await
+                .map_err(|_| anyhow::anyhow!("Download manager stopped"))?
+        }
+    }
+
     pub fn locked(&self) -> bool {
         self.exit.is_some() || self.checking_exit
     }
@@ -507,14 +519,9 @@ impl Session {
             self.stop_analysis();
         }
         cx.notify();
-        let reply = self.engine().send_form(command);
+        let reply = self.submit_form(command);
         cx.spawn(async move |this, cx| {
-            let result = match reply {
-                Ok(rx) => rx
-                    .await
-                    .unwrap_or_else(|_| Err(anyhow::anyhow!("Download manager stopped"))),
-                Err(e) => Err(e),
-            };
+            let result = reply.await;
             let _ = this.update(cx, |s, cx| {
                 let Some(draft) = s.draft.as_mut().filter(|d| d.id == id) else {
                     return;
@@ -613,6 +620,14 @@ impl Session {
             self.check_updates(cx);
         }
         cx.notify();
+    }
+
+    pub fn set_automatic(&mut self, enabled: bool, cx: &mut Context<Self>) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.locked(), "Brook is saving progress");
+        update::set_automatic(enabled)?;
+        self.automatic = enabled;
+        cx.notify();
+        Ok(())
     }
 
     fn check_updates(&mut self, cx: &mut Context<Self>) {
