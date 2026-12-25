@@ -49,6 +49,7 @@ use crate::manager::requests::Cooldown;
 pub(crate) struct Db {
     conn: Connection,
     _lock: File,
+    pub root: PathBuf,
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Settings {
@@ -123,7 +124,7 @@ impl Db {
         let mut conn = Connection::open(&path)?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         match version {
-            5 => {}
+            5 | 6 => {}
             4 => {
                 let tx = conn.transaction()?;
                 tx.prepare("SELECT id, data FROM downloads")?;
@@ -158,6 +159,11 @@ impl Db {
             while let Some(row) = rows.next()? {
                 let mut job: Job = serde_json::from_str(&row.get::<_, String>(1)?)?;
                 let d = &mut job.view;
+                if let Some(media) = &d.media {
+                    ensure!(version == 6, "Unexpected media record");
+                    crate::http::media_url(&d.url)?;
+                    media.validate()?;
+                }
                 ensure!(
                     d.id.to_string() == row.get::<_, String>(0)?
                         && d.name == files::safe_name(&d.name),
@@ -168,10 +174,25 @@ impl Db {
                     d.error = Some("Download interrupted".into());
                 }
                 if let Some(p) = &job.partial {
-                    if !files::owned_path(d, &p.path) || !p.valid_map(d.total) {
+                    if !files::owned_path(d, &p.path)
+                        || !p.valid_map(d.total)
+                        || d.media.is_some()
+                            && (p.source != d.url
+                                || p.plan.is_some()
+                                || p.complete && p.stream_hash.is_none())
+                    {
                         job.detach_partial(
                             "Invalid temporary file or chunk map. Original file kept.",
                         );
+                    } else if d.media.is_some() {
+                        // A crash can leave bytes beyond the last synced media checkpoint.
+                        // Keep the entire file and ask before discarding anything.
+                        if !p.complete
+                            && (d.bytes > 0 && p.stream_hash.is_none()
+                                || files::check(p, Some(d.bytes)).is_err())
+                        {
+                            d.needs_restart = true;
+                        }
                     } else if p.plan.is_none() && !p.complete {
                         d.needs_restart = true;
                     }
@@ -181,7 +202,11 @@ impl Db {
             }
         }
         check_ownership(&mut jobs);
-        let db = Self { conn, _lock: lock };
+        let db = Self {
+            conn,
+            _lock: lock,
+            root: data.to_owned(),
+        };
         for job in &mut jobs {
             if let Err(e) = files::clean_copy(job) {
                 job.view.error = Some(e.to_string());
@@ -197,6 +222,19 @@ impl Db {
         Ok((db, settings, jobs))
     }
     pub fn save(&self, j: &Job) -> Result<()> {
+        // Mark the profile in the same commit as its first media job. Older
+        // builds would otherwise ignore the selection and download the HTML.
+        if j.view.media.is_some()
+            && self
+                .conn
+                .pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))?
+                == 5
+        {
+            let tx = self.conn.unchecked_transaction()?;
+            tx.pragma_update(None, "user_version", 6)?;
+            save(&tx, j)?;
+            return Ok(tx.commit()?);
+        }
         save(&self.conn, j)
     }
     pub fn settings(&self, s: &Settings) -> Result<()> {

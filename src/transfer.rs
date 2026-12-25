@@ -1,3 +1,5 @@
+mod media;
+
 use std::collections::BTreeMap;
 use std::io::SeekFrom;
 use std::time::{
@@ -51,6 +53,13 @@ pub(crate) enum Event {
     Release(Release),
     Create(bool, oneshot::Sender<(std::path::PathBuf, file_id::FileId)>),
     StreamHash(String, file_id::FileId),
+    MediaSaved {
+        bytes: u64,
+        digest: String,
+        identity: file_id::FileId,
+        validator: Option<String>,
+        ack: oneshot::Sender<()>,
+    },
     Ready(Box<PartialFile>, String, Option<u64>, oneshot::Sender<()>),
     Progress(u32, u64),
     Waiting(u32),

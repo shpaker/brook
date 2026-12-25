@@ -1,6 +1,6 @@
 [package]
 name = "brook"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.100"
 
@@ -12,7 +12,7 @@ required-features = ["desktop"]
 [features]
 default = ["desktop"]
 desktop = ["dep:gpui", "dep:gpui_platform", "dep:chrono", "dep:unicode-segmentation",
-           "dep:ed25519-dalek", "dep:semver", "dep:sha2", "dep:tempfile",
+           "dep:image", "dep:semver",
            "dep:tar", "dep:flate2", "dep:zip", "dep:tray-icon", "dep:ksni",
            "dep:objc2", "dep:objc2-foundation",
            "windows-sys/Win32_Graphics_Gdi", "windows-sys/Win32_UI_HiDpi",
@@ -39,10 +39,14 @@ gpui_platform = { version = "0.3.0", features = ["runtime_shaders", "font-kit", 
 chrono = { version = "0.4", optional = true }
 unicode-segmentation = { version = "1", optional = true }
 
-ed25519-dalek = { version = "3", features = ["pem"], optional = true }
-sha2 = { version = "0.11", optional = true }
+ed25519-dalek = { version = "3", features = ["pem"] }
+sha2 = "0.11"
 semver = { version = "1", optional = true }
-tempfile = { version = "3", optional = true }
+tempfile = "3"
+process-wrap = { version = "11.1", features = ["std"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"], optional = true }
+
+zip = { version = "9.0.5", default-features = false, features = ["deflate-flate2-zlib-rs"], optional = true }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1", features = ["fs"] }
@@ -59,13 +63,9 @@ objc2 = { version = "0.6", optional = true }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSValue"], optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-tar = { version = "0.4.45", optional = true }
 flate2 = { version = "1", optional = true }
+tar = { version = "0.4.45", optional = true }
 ksni = { version = "0.3.9", default-features = false, features = ["async-io", "blocking"], optional = true }
 
-[target.'cfg(not(target_os = "linux"))'.dependencies]
-zip = { version = "9.0.5", default-features = false, features = ["deflate-flate2-zlib-rs"], optional = true }
-
 [dev-dependencies]
-tempfile = "3"
 wiremock = "0.6"

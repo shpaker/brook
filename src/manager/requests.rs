@@ -409,6 +409,7 @@ mod fairness {
                     sample: now,
                     previous: 0,
                     failed: None,
+                    reserved: None,
                 },
             );
             for _ in 0..count {

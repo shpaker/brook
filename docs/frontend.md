@@ -43,11 +43,17 @@ The [manager](../src/manager.rs) serializes commands and publishes snapshots. Vi
 
 **New Download** always targets the queue. The session reads a valid clipboard link on creation of a fresh draft. Edits update the draft in memory. Reopening the panel rebuilds the fields from that draft. A folder picker or submission result applies only to its originating draft ID. Canceling the form or successfully adding a download clears it. Setting a default folder keeps it open.
 
-The watch channel can skip intermediate snapshots. For Add and SetFolder, `send_form` puts the command on the normal queue and returns a one-shot reply after snapshot publication. The form uses that reply to show an error or accept the result, even if its window closed in the meantime.
+The form starts with one URL field. A recognized file address offers **Download**. An unknown address offers **Download file** and **Analyze media** with equal priority. Pressing Enter in the URL field moves focus to the actions. Neither action runs until selected. A deliberate paste of a recognized media address analyzes the link if the media tools are installed. A suggestion prefilled from the clipboard waits for the user to request analysis. On first use, the user confirms the media tools installation before running analysis.
+
+The session performs analysis off the UI thread and discards results for replaced addresses. The result shows the available video and audio choices, with additional combinations under **Advanced**. A thumbnail is optional and loads separately. The user can expand the folder control, choose a directory and set the default with the same controls used for files. Downloading again from history preserves the chosen media format.
+
+The watch channel can skip intermediate snapshots. For Add, AddMedia and SetFolder, `send_form` puts the command on the normal queue and returns a one-shot reply after snapshot publication. The form uses that reply to show an error or accept the result, even if its window closed in the meantime.
 
 ## Quit and installation
 
 Before deciding whether to quit, the session locks new actions and calls `flush_commands`. The manager publishes the effect of earlier commands, including a resume sent immediately before quit. Active downloads and unsaved changes require confirmation. Before a confirmed quit or update, the session checks again for newly active downloads. It sends PauseAll and waits for a snapshot with pause acknowledged, no active transfers and no unsaved changes. Application shutdown drops the tray and joins the manager.
+
+The same automatic update setting controls Brook and installed media tools. The session installs and updates the tools in the background. The update dialog can also check the installed tools on demand.
 
 ## Extending the frontend
 

@@ -1,11 +1,28 @@
+use std::sync::Arc;
+use std::sync::atomic::{
+    AtomicBool,
+    Ordering,
+};
+
+use brook::media::{
+    self,
+    Kind,
+};
+use media_form::{
+    Options,
+    Stage,
+};
 use presentation::Summary;
 
 use super::*;
 
 pub(super) struct Draft {
-    id: Uuid,
+    pub id: Uuid,
     pub url: String,
     pub folder: String,
+    pub kind: Kind,
+    pub folder_open: bool,
+    pub media: Stage,
     pub error: Option<String>,
     pub picking: bool,
     pub submitting: bool,
@@ -15,13 +32,67 @@ impl Draft {
     fn new(url: String, folder: String) -> Self {
         Self {
             id: Uuid::new_v4(),
+            kind: media::classify(&url),
             url,
             folder,
+            folder_open: false,
+            media: Stage::Address,
             error: None,
             picking: false,
             submitting: false,
         }
     }
+
+    fn set_url(&mut self, url: String) -> bool {
+        if self.url == url {
+            return false;
+        }
+        self.kind = media::classify(&url);
+        self.url = url;
+        self.error = None;
+        matches!(
+            std::mem::replace(&mut self.media, Stage::Address),
+            Stage::Analyze(_)
+        )
+    }
+
+    pub fn primary(&self) -> Option<Act> {
+        if self.submitting || self.picking {
+            return None;
+        }
+        match self.media {
+            Stage::Ready(_) | Stage::Replay(_) => Some(Act::SubmitMedia),
+            Stage::Install(_) | Stage::Analyze(_) => None,
+            Stage::Address => match self.kind {
+                Kind::Media => Some(Act::AnalyzeMedia),
+                Kind::File => Some(Act::Submit),
+                Kind::Unknown | Kind::Invalid => None,
+            },
+        }
+    }
+
+    fn should_analyze(&self, pasted: bool) -> bool {
+        pasted && self.kind == Kind::Media && matches!(self.media, Stage::Address)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum MediaTask {
+    Checking,
+    Installing,
+    Updating,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Submission {
+    File,
+    Folder,
+    Media,
+}
+
+struct Analysis {
+    stop: Arc<AtomicBool>,
+    done: tokio::sync::oneshot::Receiver<()>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -38,6 +109,10 @@ pub(super) struct Session {
     pub draft: Option<Draft>,
     pub update: Update,
     pub automatic: bool,
+    pub media_installed: bool,
+    pub media_task: Option<MediaTask>,
+    pub media_update_error: bool,
+    media_analysis: Option<Analysis>,
     installation: Option<file_id::FileId>,
     pub exit: Option<Exit>,
     checking_exit: bool,
@@ -65,7 +140,7 @@ impl Session {
                         .timer(Duration::from_secs(wait))
                         .await;
                     let Ok(next) = this.update(cx, |this, cx| {
-                        if this.state.busy() || !this.automatic {
+                        if this.state.busy() || this.media_analysis.is_some() || !this.automatic {
                             return 60;
                         }
                         this.check_updates(cx);
@@ -80,9 +155,28 @@ impl Session {
         }
 
         cx.on_app_quit(|this, _| {
+            this.stop_analysis();
+            let analysis = this.media_analysis.take();
             // Close the command queue and join the manager before platform teardown.
             this.engine.take();
-            async {}
+            async move {
+                if let Some(analysis) = analysis {
+                    let _ = analysis.done.await;
+                }
+            }
+        })
+        .detach();
+        let task = cx
+            .background_executor()
+            .spawn(async { media_tools::installed() });
+        cx.spawn(async move |this, cx| {
+            let installed = task.await;
+            let _ = this.update(cx, |s, cx| {
+                s.media_task = None;
+                s.media_installed = installed;
+                s.start_analysis(cx);
+                cx.notify();
+            });
         })
         .detach();
         Self {
@@ -92,6 +186,10 @@ impl Session {
             draft: None,
             update: Update::Idle,
             automatic: update::automatic(),
+            media_installed: false,
+            media_task: Some(MediaTask::Checking),
+            media_update_error: false,
+            media_analysis: None,
             installation: update::installation().ok(),
             exit: None,
             checking_exit: false,
@@ -126,27 +224,215 @@ impl Session {
             if self.draft.as_ref().is_some_and(|d| d.submitting) {
                 return;
             }
+            self.stop_analysis();
             self.draft = None;
         }
         cx.notify();
     }
 
-    pub fn new_download(&mut self, initial: Option<(String, String)>, cx: &mut Context<Self>) {
+    pub fn new_download(&mut self, initial: Option<&Download>, cx: &mut Context<Self>) {
         if self.locked() {
             return;
         }
         self.prompt = None;
         self.draft.get_or_insert_with(|| {
-            let (url, folder) = initial.unwrap_or_else(|| {
-                let link = cx
-                    .read_from_clipboard()
-                    .and_then(|i| i.text())
-                    .filter(|s| brook::parse_url(s).is_ok())
-                    .unwrap_or_default();
-                (link.trim().into(), self.state.folder.display().to_string())
-            });
-            Draft::new(url, folder)
+            if let Some(d) = initial {
+                let mut draft = Draft::new(d.url.clone(), d.folder.display().to_string());
+                draft.folder_open = !d.folder.is_dir();
+                if let Some(selection) = &d.media {
+                    draft.media = Stage::Replay(selection.clone());
+                }
+                return draft;
+            }
+            let link = cx
+                .read_from_clipboard()
+                .and_then(|i| i.text())
+                .filter(|s| brook::parse_url(s).is_ok())
+                .unwrap_or_default();
+            Draft::new(link.trim().into(), self.state.folder.display().to_string())
         });
+        cx.notify();
+    }
+
+    pub fn edit_draft(
+        &mut self,
+        url: String,
+        folder: String,
+        pasted: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(draft) = self.draft.as_mut().filter(|d| !d.submitting) else {
+            return;
+        };
+        let changed = draft.url != url || draft.folder != folder;
+        let stop = draft.set_url(url);
+        draft.folder = folder;
+        let analyze = draft.should_analyze(pasted);
+        if stop {
+            self.stop_analysis();
+        }
+        if analyze {
+            self.analyze_media(cx);
+        } else if changed {
+            cx.notify();
+        }
+    }
+
+    pub fn analyze_media(&mut self, cx: &mut Context<Self>) {
+        let Some(draft) = self.draft.as_mut().filter(|d| {
+            !d.submitting && d.kind != Kind::Invalid && matches!(d.media, Stage::Address)
+        }) else {
+            return;
+        };
+        draft.error = None;
+        draft.media = Stage::Analyze(Uuid::new_v4());
+        self.start_analysis(cx);
+        cx.notify();
+    }
+
+    fn stop_analysis(&self) {
+        if let Some(analysis) = &self.media_analysis {
+            analysis.stop.store(true, Ordering::Relaxed);
+        }
+    }
+
+    pub fn cancel_media(&mut self, cx: &mut Context<Self>) {
+        self.stop_analysis();
+        if let Some(draft) = &mut self.draft {
+            draft.media = Stage::Address;
+            draft.error = None;
+        }
+        cx.notify();
+    }
+
+    fn start_analysis(&mut self, cx: &mut Context<Self>) {
+        if self.locked()
+            || self.media_analysis.is_some()
+            || self.media_task == Some(MediaTask::Checking)
+        {
+            return;
+        }
+        let Some(draft) = &mut self.draft else { return };
+        let Stage::Analyze(id) = draft.media else {
+            return;
+        };
+        if !self.media_installed {
+            draft.media = Stage::Install(id);
+            return;
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let (done, completion) = tokio::sync::oneshot::channel();
+        self.media_analysis = Some(Analysis {
+            stop: stop.clone(),
+            done: completion,
+        });
+        let url = draft.url.trim().to_owned();
+        let task = cx.background_executor().spawn(async move {
+            let result = media::analyze(&url, &stop);
+            let _ = done.send(());
+            result
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |s, cx| {
+                s.media_analysis = None;
+                if let Some(draft) = &mut s.draft
+                    && matches!(draft.media, Stage::Analyze(request) if request == id)
+                {
+                    match result {
+                        Ok(mut info) if !info.video.is_empty() || !info.audio.is_empty() => {
+                            let thumbnail = info.thumbnail.take();
+                            draft.media = Stage::Ready(Box::new(Options::new(id, info)));
+                            if let Some(url) = thumbnail {
+                                s.load_thumbnail(id, url, cx);
+                            }
+                        }
+                        Ok(_) => {
+                            draft.media = Stage::Address;
+                            draft.error =
+                                Some("This link has no downloadable video or audio.".into());
+                        }
+                        Err(error) => {
+                            draft.media = Stage::Address;
+                            draft.error = Some(error.to_string());
+                        }
+                    }
+                }
+                s.start_analysis(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn load_thumbnail(&self, id: Uuid, url: String, cx: &mut Context<Self>) {
+        let task = cx
+            .background_executor()
+            .spawn(async move { media_form::thumbnail(&url) });
+        cx.spawn(async move |this, cx| {
+            let Ok(image) = task.await else { return };
+            let _ = this.update(cx, |s, cx| {
+                if let Some(draft) = &mut s.draft
+                    && let Stage::Ready(options) = &mut draft.media
+                    && id == options.id
+                {
+                    options.thumbnail = Some(image);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn install_media(&mut self, cx: &mut Context<Self>) {
+        if self.media_task.is_some() {
+            return;
+        }
+        let Some(draft) = &mut self.draft else { return };
+        let id = draft.id;
+        let request = match draft.media {
+            Stage::Install(request) => Some(request),
+            Stage::Replay(_) if !self.media_installed => None,
+            _ => return,
+        };
+        draft.error = None;
+        self.media_task = Some(MediaTask::Installing);
+        let task = cx
+            .background_executor()
+            .spawn(async { media_tools::install() });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |s, cx| {
+                s.media_task = None;
+                s.media_installed |= result.is_ok();
+                if let Some(draft) = &mut s.draft
+                    && draft.id == id
+                    && match (&draft.media, request) {
+                        (Stage::Install(current), Some(expected)) => *current == expected,
+                        (Stage::Replay(_), None) => true,
+                        _ => false,
+                    }
+                {
+                    match result {
+                        Ok(()) => {
+                            if let Some(request) = request {
+                                draft.media = Stage::Analyze(request);
+                            }
+                        }
+                        Err(error) => draft.error = Some(error.to_string()),
+                    }
+                }
+                if s.media_installed
+                    && let Some(draft) = &mut s.draft
+                    && let Stage::Install(request) = draft.media
+                {
+                    draft.media = Stage::Analyze(request);
+                }
+                s.start_analysis(cx);
+                cx.notify();
+            });
+        })
+        .detach();
         cx.notify();
     }
 
@@ -186,22 +472,40 @@ impl Session {
         cx.notify();
     }
 
-    pub fn submit(&mut self, set_folder: bool, cx: &mut Context<Self>) {
+    pub fn submit(&mut self, submission: Submission, cx: &mut Context<Self>) {
         let Some(draft) = self.draft.as_mut().filter(|d| !d.submitting && !d.picking) else {
             return;
         };
         let id = draft.id;
-        let command = if set_folder {
-            Command::SetFolder(draft.folder.as_str().into())
-        } else {
-            Command::Add {
+        let command = match submission {
+            Submission::Folder => Command::SetFolder(draft.folder.as_str().into()),
+            Submission::File => Command::Add {
                 url: draft.url.clone(),
                 folder: draft.folder.as_str().into(),
                 set_default: false,
+            },
+            Submission::Media => {
+                let Some(selection) = draft.media.selection() else {
+                    return;
+                };
+                if !self.media_installed {
+                    return;
+                }
+                Command::AddMedia {
+                    url: draft.url.clone(),
+                    folder: draft.folder.as_str().into(),
+                    selection: selection.clone(),
+                }
             }
         };
+        if matches!(submission, Submission::File) && matches!(draft.media, Stage::Analyze(_)) {
+            draft.media = Stage::Address;
+        }
         draft.submitting = true;
         draft.error = None;
+        if !matches!(submission, Submission::Folder) {
+            self.stop_analysis();
+        }
         cx.notify();
         let reply = self.engine().send_form(command);
         cx.spawn(async move |this, cx| {
@@ -312,12 +616,14 @@ impl Session {
     }
 
     fn check_updates(&mut self, cx: &mut Context<Self>) {
-        if self.locked()
-            || matches!(
-                self.update,
-                Update::Ready(_) | Update::Installing | Update::Checking
-            )
-        {
+        if self.locked() {
+            return;
+        }
+        self.check_media_updates(cx);
+        if matches!(
+            self.update,
+            Update::Ready(_) | Update::Installing | Update::Checking
+        ) {
             return;
         }
         self.update = Update::Checking;
@@ -337,6 +643,27 @@ impl Session {
             });
         })
         .detach();
+    }
+
+    pub fn check_media_updates(&mut self, cx: &mut Context<Self>) {
+        if !self.media_installed || self.media_task.is_some() || self.locked() {
+            return;
+        }
+        self.media_task = Some(MediaTask::Updating);
+        self.media_update_error = false;
+        let task = cx
+            .background_executor()
+            .spawn(async { media_tools::update() });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |s, cx| {
+                s.media_task = None;
+                s.media_update_error = result.is_err();
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
     fn install(&mut self, cx: &mut Context<Self>) {
         let Update::Ready(pkg) = std::mem::replace(&mut self.update, Update::Installing) else {
@@ -363,5 +690,37 @@ impl Session {
             });
         })
         .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        Act,
+        Draft,
+        Stage,
+        Uuid,
+    };
+
+    #[test]
+    fn only_a_paste_starts_analysis_for_a_known_link() {
+        let draft = Draft::new("https://youtu.be/example".into(), "/downloads".into());
+        assert_eq!(draft.primary(), Some(Act::AnalyzeMedia));
+        assert!(draft.should_analyze(true));
+        assert!(!draft.should_analyze(false));
+    }
+
+    #[test]
+    fn editing_the_url_invalidates_analysis_and_removes_the_default_for_unknown_links() {
+        let mut draft = Draft::new("https://youtu.be/example".into(), "/downloads".into());
+        draft.media = Stage::Analyze(Uuid::new_v4());
+        assert_eq!(draft.primary(), None);
+        assert!(!draft.set_url(draft.url.clone()));
+        assert!(draft.set_url("https://example.org/no-extension".into()));
+        assert!(matches!(draft.media, Stage::Address));
+        assert!(!draft.should_analyze(true));
+        assert_eq!(draft.primary(), None);
+        assert!(!draft.set_url("https://example.org/video.mp4?download=1".into()));
+        assert_eq!(draft.primary(), Some(Act::Submit));
     }
 }

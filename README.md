@@ -24,7 +24,7 @@ On Linux, Brook uses StatusNotifierItem. If clicking the icon opens a menu, choo
 
 ## Downloads
 
-Press **+**, enter an HTTP or HTTPS link, check the folder and choose **Download**. Brook suggests a suitable clipboard link. **Set as default** remembers the folder. Brook blocks redirects from HTTPS to HTTP.
+Press **+** and enter an HTTP or HTTPS link. For a direct file, check the folder and choose **Download**. Expand the folder to change it or choose **Set as default**. When the type is unclear, choose **Download file** or **Analyze media**. Brook waits for your choice before contacting the site. Ordinary file downloads block HTTPS to HTTP redirects.
 
 Brook keeps one draft in memory. Hiding the panel preserves the link and folder. Opening **New Download** from history or the tray returns to that draft, even if the clipboard has changed. **Cancel**, a successful submission or quitting Brook clears it.
 
@@ -43,13 +43,23 @@ Use **Quit Brook** to exit. If downloads are active, **Pause all and quit** save
 
 Use the arrow keys to select, Space to pause or resume, Enter to activate, Shift+F10 to open the menu and Esc to go back.
 
-### Rate limits
+### Public video and audio
+
+Paste a link to a single public post. Brook recognizes common media links locally. On first use, choose **Install media tools** to download the [optional components](docs/media-tools.md). Once installed, pasting a recognized link starts analysis. If Brook suggested a link from the clipboard, choose **Analyze media** to start.
+
+Choose **Video** for the best available quality or select a resolution. **Audio** offers the original audio, MP3 or M4A. **Advanced** shows available variants for the current choice. Choose **Download** to add one file to the queue. Site support depends on yt-dlp and can change. Brook does not import browser cookies. Sign-in, live streams, photo galleries and playlist downloads are outside this feature.
+
+One media download runs at a time. **Resume** checks the original link and saved bytes. Some sites require retransmitting the saved prefix to check it. A separate audio track and final assembly may need to run again. Allow room for the source tracks and the assembled file. The first media job upgrades the profile to version 6. Earlier Brook versions cannot open that profile.
+
+### Rate limits for file downloads
 
 On HTTP 429 Brook shows **Rate limited** with a countdown. Downloads from that origin wait together. Brook preserves Retry-After deadlines across restarts. Without a usable deadline, the delay starts at 30 seconds and doubles up to five minutes. Requests resume one at a time and concurrency increases after confirmed progress. After ten consecutive refusals without progress, use **Resume** on the interrupted download.
 
 ### Updates
 
 Install the first version with update support manually. Release builds check GitHub for newer stable versions and download updates in the background. Open **Brook updates** to check manually or disable automatic checks. Choose **Later**, **Update and quit** or **Pause all and update**. Reopen Brook manually. Installation requires a writable application directory.
+
+The same automatic update setting covers installed media components. You can also check them manually in **Brook updates**.
 
 Brook verifies the Ed25519 signature on SHA256SUMS and checks the archive digest before installation. To verify a signed release manually, use a trusted copy of [update.pub](assets/update.pub) with OpenSSL 3 and compare your archive's SHA-256 with the corresponding line.
 

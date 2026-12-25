@@ -1,3 +1,5 @@
+use session::MediaTask;
+
 use super::presentation::*;
 use super::*;
 use crate::Close;
@@ -73,9 +75,9 @@ impl Render for Tip {
 }
 fn button(
     action: Act,
-    title: &'static str,
+    title: impl Into<SharedString>,
     t: Theme,
-    cx: &mut Context<DownloadsView>,
+    cx: &Context<DownloadsView>,
 ) -> Stateful<Div> {
     div()
         .id(SharedString::from(format!("{action:?}")))
@@ -123,7 +125,7 @@ fn text_button(
     action: Act,
     title: &'static str,
     t: Theme,
-    cx: &mut Context<DownloadsView>,
+    cx: &Context<DownloadsView>,
 ) -> Stateful<Div> {
     button(action, title, t, cx)
         .px_3()
@@ -132,12 +134,7 @@ fn text_button(
         .border_color(rgb(t.line))
         .child(title)
 }
-fn blue(
-    action: Act,
-    title: &'static str,
-    t: Theme,
-    cx: &mut Context<DownloadsView>,
-) -> Stateful<Div> {
+fn blue(action: Act, title: &'static str, t: Theme, cx: &Context<DownloadsView>) -> Stateful<Div> {
     button(action, title, t, cx)
         .px_3()
         .bg(rgb(t.blue))
@@ -180,6 +177,187 @@ fn group(title: &'static str, count: usize, t: Theme) -> Div {
 }
 
 impl DownloadsView {
+    fn picker(
+        &self,
+        picker: Picker,
+        options: &media_form::Options,
+        t: Theme,
+        cx: &Context<Self>,
+    ) -> Div {
+        let (choice, variant) = options.picked();
+        let (title, labels, selected): (&str, Vec<_>, usize) = match picker {
+            Picker::Quality => (
+                if options.audio { "Format" } else { "Quality" },
+                options.choices().iter().map(|c| c.label.as_str()).collect(),
+                choice,
+            ),
+            Picker::Variant => (
+                if options.audio {
+                    "Audio settings"
+                } else {
+                    "Video format"
+                },
+                options.choices()[choice]
+                    .variants
+                    .iter()
+                    .map(|v| v.label.as_str())
+                    .collect(),
+                variant,
+            ),
+        };
+        let expanded = options.picker == Some(picker);
+        let current = labels.get(selected).copied().unwrap_or("Automatic");
+        let mut field = div().flex().flex_col().gap_1().child(
+            button(
+                Act::MediaPicker(picker),
+                format!("{title}, {current}"),
+                t,
+                cx,
+            )
+            .track_focus(match picker {
+                Picker::Quality => &self.quality_action,
+                Picker::Variant => &self.variant_action,
+            })
+            .aria_expanded(expanded)
+            .w_full()
+            .px_2()
+            .justify_start()
+            .border_1()
+            .border_color(rgb(t.line))
+            .child(div().text_color(rgb(t.muted)).child(title))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .truncate()
+                    .text_right()
+                    .child(current.to_owned()),
+            )
+            .child(if expanded { "▴" } else { "▾" }),
+        );
+        if expanded {
+            let mut list = div()
+                .id(match picker {
+                    Picker::Quality => "media-quality",
+                    Picker::Variant => "media-variant",
+                })
+                .role(Role::ListBox)
+                .aria_label(title)
+                .max_h(px(128.))
+                .overflow_y_scroll()
+                .rounded_md()
+                .bg(rgb(t.face));
+            for (index, label) in labels.into_iter().enumerate() {
+                let active = index == selected;
+                list = list.child(
+                    button(Act::MediaPick(picker, index), label.to_owned(), t, cx)
+                        .role(Role::ListBoxOption)
+                        .aria_selected(active)
+                        .w_full()
+                        .justify_start()
+                        .px_2()
+                        .when(active, |b| b.bg(rgb(t.selected)).text_color(rgb(t.accent)))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .truncate()
+                                .child(label.to_owned()),
+                        ),
+                );
+            }
+            field = field.child(list);
+        }
+        field
+    }
+
+    fn media_options(&self, options: &media_form::Options, t: Theme, cx: &Context<Self>) -> Div {
+        let info = &options.info;
+        let mut preview = div().flex().items_center().gap_2();
+        if let Some(thumbnail) = &options.thumbnail {
+            preview = preview.child(
+                div()
+                    .flex_none()
+                    .rounded_md()
+                    .overflow_hidden()
+                    .bg(rgb(t.face))
+                    .child(
+                        img(thumbnail.clone())
+                            .w(px(media_form::PREVIEW_WIDTH as f32))
+                            .h(px(media_form::PREVIEW_HEIGHT as f32))
+                            .object_fit(ObjectFit::Fill),
+                    ),
+            );
+        }
+        preview = preview.child(
+            div()
+                .flex()
+                .flex_col()
+                .min_w_0()
+                .flex_1()
+                .child(
+                    div()
+                        .overflow_hidden()
+                        .truncate()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(t.text))
+                        .child(info.title.clone()),
+                )
+                .when_some(info.duration, |column, seconds| column.child(time(seconds))),
+        );
+
+        let mut modes = div().flex().gap_1().rounded_md().bg(rgb(t.face)).p_1();
+        for (audio, available, title) in [
+            (false, !info.video.is_empty(), "Video"),
+            (true, !info.audio.is_empty(), "Audio"),
+        ] {
+            if available {
+                let selected = options.audio == audio;
+                modes = modes.child(
+                    button(Act::MediaMode(audio), title, t, cx)
+                        .role(Role::RadioButton)
+                        .aria_selected(selected)
+                        .flex_1()
+                        .h(px(28.))
+                        .when(selected, |b| {
+                            b.bg(rgb(t.selected)).text_color(rgb(t.accent))
+                        })
+                        .child(title),
+                );
+            }
+        }
+        let choices = options.choices();
+        let (choice, variant) = options.picked();
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(preview)
+            .child(modes)
+            .child(self.picker(Picker::Quality, options, t, cx));
+        if let Some(selected) = choices.get(choice) {
+            body = body.child(
+                button(Act::MediaAdvanced, "Advanced", t, cx)
+                    .aria_expanded(options.advanced)
+                    .justify_start()
+                    .text_color(rgb(t.accent))
+                    .child(if options.advanced { "▾" } else { "▸" })
+                    .child("Advanced"),
+            );
+            if options.advanced {
+                body = if selected.variants.len() > 1 {
+                    body.child(self.picker(Picker::Variant, options, t, cx))
+                } else if let Some(format) = selected.variants.get(variant) {
+                    body.child(wrappable(&format.label))
+                } else {
+                    body
+                };
+            }
+        }
+        body
+    }
+
     fn row(&self, d: &Download, t: Theme, cx: &mut Context<Self>) -> Stateful<Div> {
         let id = d.id;
         let (glyph, tint) = desktop::icon(&d.path());
@@ -529,39 +707,150 @@ impl DownloadsView {
             .justify_end()
             .items_center()
             .gap_2();
-        let exiting = self.session.read(cx).locked();
+        let session = self.session.read(cx);
+        let exiting = session.locked();
+        let media_ready = sheet == Sheet::Add
+            && session
+                .draft
+                .as_ref()
+                .is_some_and(|d| matches!(d.media, Stage::Ready(_)));
+        if media_ready {
+            body = body.gap_2();
+        }
         let title = match sheet {
             Sheet::Add => {
-                body = body
-                    .child("URL")
-                    .child(self.url.clone())
-                    .child("Folder")
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(div().flex_1().min_w_0().child(self.folder.clone()))
-                            .child(text_button(Act::Browse, "Browse…", t, cx)),
-                    )
-                    .child(
-                        div().flex().justify_start().child(
-                            button(Act::SetDefault, "Set as default", t, cx)
+                body = body.child(self.url.clone());
+                let session = self.session.read(cx);
+                if let Some(draft) = &session.draft {
+                    let media_install = matches!(draft.media, Stage::Install(_))
+                        || matches!(draft.media, Stage::Replay(_)) && !session.media_installed;
+                    match &draft.media {
+                        Stage::Ready(options) => {
+                            body = body.child(self.media_options(options, t, cx))
+                        }
+                        Stage::Replay(selection) => {
+                            body = body.child(wrappable(&selection.filename()));
+                        }
+                        Stage::Analyze(_) => body = body.child("Analyzing media…"),
+                        _ => {}
+                    }
+                    if media_install {
+                        body = body.child(
+                            "Brook needs additional components to download video and audio.",
+                        );
+                        if let Some((download, installed)) = media_tools::estimate() {
+                            body = body.child(format!(
+                                "{} to download · {} on disk",
+                                bytes(download),
+                                bytes(installed)
+                            ));
+                        }
+                    }
+                    if draft.kind != Kind::Invalid {
+                        let label = if draft.folder.is_empty() {
+                            "Choose a folder"
+                        } else {
+                            &draft.folder
+                        };
+                        body =
+                            body.child(
+                                button(
+                                    Act::ToggleFolder,
+                                    format!("Download folder, {label}"),
+                                    t,
+                                    cx,
+                                )
+                                .aria_expanded(draft.folder_open)
+                                .justify_start()
+                                .w_full()
                                 .px_2()
-                                .text_color(rgb(t.accent))
-                                .child("Set as default"),
-                        ),
-                    );
-                if let Some(draft) = &self.session.read(cx).draft {
+                                .child(icon("folder-open", 16., t.muted))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .overflow_hidden()
+                                        .truncate()
+                                        .child(label.to_owned()),
+                                )
+                                .child(if draft.folder_open { "▴" } else { "▾" }),
+                            );
+                        if draft.folder_open {
+                            body = body
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(div().flex_1().min_w_0().child(self.folder.clone()))
+                                        .child(text_button(Act::Browse, "Browse…", t, cx)),
+                                )
+                                .child(
+                                    div().flex().justify_start().child(
+                                        button(Act::SetDefault, "Set as default", t, cx)
+                                            .px_2()
+                                            .text_color(rgb(t.accent))
+                                            .child("Set as default"),
+                                    ),
+                                );
+                        }
+                    } else if !draft.url.trim().is_empty() {
+                        body = body.child("Enter an HTTP or HTTPS URL");
+                    }
                     if let Some(error) = &draft.error {
                         body = body.child(div().text_color(rgb(t.danger)).child(wrappable(error)));
                     }
-                    if draft.submitting {
+                    if exiting || draft.submitting {
                         actions = actions.child("Saving…");
+                    } else if media_install {
+                        actions = actions.child(text_button(Act::CancelMedia, "Back", t, cx));
+                        match session.media_task {
+                            Some(MediaTask::Checking) => {
+                                actions = actions.child("Checking media tools…")
+                            }
+                            Some(MediaTask::Installing) => {
+                                actions = actions.child("Installing media tools…")
+                            }
+                            Some(MediaTask::Updating) => {
+                                actions = actions.child("Updating media tools…")
+                            }
+                            None if media_tools::estimate().is_some() => {
+                                actions = actions.child(blue(
+                                    Act::InstallMedia,
+                                    "Install media tools",
+                                    t,
+                                    cx,
+                                ));
+                            }
+                            None => {
+                                body = body.child("Media tools are unavailable on this platform.")
+                            }
+                        }
                     } else {
-                        actions = actions
-                            .child(text_button(Act::Dismiss, "Cancel", t, cx))
-                            .child(blue(Act::Submit, "Download", t, cx));
+                        actions = match (&draft.media, draft.kind) {
+                            (Stage::Analyze(_), _) => {
+                                actions.child(text_button(Act::CancelMedia, "Stop analysis", t, cx))
+                            }
+                            (Stage::Ready(_), _) => actions
+                                .child(text_button(Act::CancelMedia, "Back", t, cx))
+                                .child(blue(Act::SubmitMedia, "Download", t, cx)),
+                            (Stage::Replay(_), _) => actions
+                                .child(text_button(Act::Dismiss, "Cancel", t, cx))
+                                .child(blue(Act::SubmitMedia, "Download", t, cx)),
+                            (Stage::Address, Kind::Media) => actions
+                                .child(text_button(Act::Submit, "Download file", t, cx))
+                                .child(blue(Act::AnalyzeMedia, "Analyze media", t, cx)),
+                            (Stage::Address, Kind::Unknown) => actions
+                                .child(
+                                    text_button(Act::Submit, "Download file", t, cx)
+                                        .track_focus(&self.file_action),
+                                )
+                                .child(text_button(Act::AnalyzeMedia, "Analyze media", t, cx)),
+                            (Stage::Address, Kind::File) => actions
+                                .child(text_button(Act::Dismiss, "Cancel", t, cx))
+                                .child(blue(Act::Submit, "Download", t, cx)),
+                            _ => actions,
+                        };
                     }
                 }
                 "New download"
@@ -583,7 +872,13 @@ impl DownloadsView {
                         ("Added", date(d.created, true)),
                         (
                             "Mode",
-                            if d.parallel() {
+                            if let Some(media) = &d.media {
+                                if media.is_audio() {
+                                    "Media audio".into()
+                                } else {
+                                    "Media video".into()
+                                }
+                            } else if d.parallel() {
                                 "Parallel".into()
                             } else {
                                 "Single stream".into()
@@ -597,7 +892,9 @@ impl DownloadsView {
                     if d.status.queued() || d.status == Status::Failed {
                         fields.push((
                             "Resume",
-                            if d.parallel() && !d.needs_restart {
+                            if d.media.is_some() && !d.needs_restart {
+                                "Checks source before resuming".into()
+                            } else if d.parallel() && !d.needs_restart {
                                 "Available".into()
                             } else if d.status == Status::Queued || d.retry_after.is_some() {
                                 "Checking…".into()
@@ -754,6 +1051,38 @@ impl DownloadsView {
                         }
                     }
                 }
+                let session = self.session.read(cx);
+                if session.media_installed {
+                    let message = if session.media_task == Some(MediaTask::Updating) {
+                        "Updating media tools…"
+                    } else if session.media_update_error {
+                        "Could not retrieve a verified media update. Try again later."
+                    } else {
+                        "Media tools installed"
+                    };
+                    body = body.child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .items_center()
+                            .justify_between()
+                            .child(message)
+                            .when(
+                                matches!(session.update, Update::Ready(_))
+                                    && session.media_task.is_none()
+                                    && !exiting,
+                                |row| {
+                                    row.child(text_button(
+                                        Act::CheckMediaUpdates,
+                                        "Check media updates",
+                                        t,
+                                        cx,
+                                    ))
+                                },
+                            ),
+                    );
+                }
                 if !exiting && !cfg!(debug_assertions) {
                     body = body.child(div().flex().child(text_button(
                         Act::ToggleUpdates,
@@ -779,13 +1108,13 @@ impl DownloadsView {
                     .state
                     .downloads
                     .iter()
-                    .filter(|d| d.status.busy() && !d.parallel())
+                    .filter(|d| d.status.busy() && d.media.is_none() && !d.parallel())
                     .count();
                 let unsaved = self.state.unsaved();
                 body = body.child(if unsaved {
                     "Could not save progress. Check available disk space and folder permissions, then try again."
                 } else {
-                    "Pausing saves completed chunks and stops all downloads."
+                    "Pausing saves progress and stops all downloads."
                 });
                 if count > 0 {
                     body = body.child(format!("Downloads that may need to start over: {count}"))
@@ -831,6 +1160,7 @@ impl DownloadsView {
             .max_h(w.viewport_size().height - px(24.))
             .p_4()
             .gap_4()
+            .when(media_ready, |dialog| dialog.p_3().gap_3())
             .child(
                 div()
                     .flex_none()

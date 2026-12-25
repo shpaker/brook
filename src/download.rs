@@ -51,6 +51,8 @@ impl Status {
 pub struct Download {
     pub id: Uuid,
     pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media: Option<crate::media::Selection>,
     pub domain: String,
     pub folder: PathBuf,
     pub name: String,
@@ -87,7 +89,8 @@ impl Download {
         self.parts > 1
     }
     pub fn would_lose_progress(&self) -> bool {
-        self.bytes > 0 && self.status != Status::Completed
+        self.status != Status::Completed
+            && (self.bytes > 0 || self.media.is_some() && self.needs_restart)
     }
     pub(crate) fn new(url: url::Url, folder: PathBuf) -> Self {
         Self {
@@ -95,6 +98,7 @@ impl Download {
             domain: url.host_str().unwrap_or_default().into(),
             name: crate::files::filename(&url, None),
             url: url.into(),
+            media: None,
             folder,
             status: Status::Queued,
             created: now(),

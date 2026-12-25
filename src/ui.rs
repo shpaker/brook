@@ -1,4 +1,6 @@
 mod input;
+mod media_form;
+mod media_tools;
 mod presentation;
 mod render;
 mod session;
@@ -8,6 +10,7 @@ mod update;
 
 use std::time::Duration;
 
+use brook::media::Kind;
 use brook::{
     Command,
     Download,
@@ -20,9 +23,14 @@ use gpui::prelude::*;
 use gpui::*;
 use input::TextInput;
 pub use input::bind;
+use media_form::{
+    Picker,
+    Stage,
+};
 use session::{
     Exit as ExitMode,
     Session,
+    Submission,
 };
 use shell::Surface;
 pub(crate) use shell::{
@@ -42,8 +50,17 @@ enum Act {
     Dispatch(tray::Event),
     Dismiss,
     Browse,
+    ToggleFolder,
     SetDefault,
     Submit,
+    SubmitMedia,
+    AnalyzeMedia,
+    InstallMedia,
+    CancelMedia,
+    MediaMode(bool),
+    MediaAdvanced,
+    MediaPicker(Picker),
+    MediaPick(Picker, usize),
     Clear,
     Row(Uuid),
     Main(Uuid),
@@ -57,6 +74,7 @@ enum Act {
     Exit,
     Updates,
     CheckUpdates,
+    CheckMediaUpdates,
     Releases,
     Install,
     ToggleUpdates,
@@ -86,8 +104,15 @@ struct DownloadsView {
     modal: FocusHandle,
     selected: Option<Uuid>,
     sheet: Option<Sheet>,
+    draft_id: Option<Uuid>,
     url: Entity<TextInput>,
+    url_pastes: usize,
     folder: Entity<TextInput>,
+    file_action: FocusHandle,
+    quality_action: FocusHandle,
+    variant_action: FocusHandle,
+    panel_height: Option<Pixels>,
+    requested_panel_height: Option<Pixels>,
     query: Entity<TextInput>,
     list: ScrollHandle,
     message: Option<String>,
@@ -136,12 +161,16 @@ impl DownloadsView {
         }
         let query = input::field("Search downloads", cx);
         cx.observe(&query, |_, _, cx| cx.notify()).detach();
-        let url = input::field("https://", cx);
+        let url = input::field("Paste a link", cx);
         let folder = input::field("Download folder", cx);
-        for field in [&url, &folder] {
-            cx.observe(field, |view, _, cx| view.save_draft(cx))
-                .detach();
-        }
+        cx.observe(&url, |view, field, cx| {
+            let pastes = field.read(cx).pastes;
+            let pasted = std::mem::replace(&mut view.url_pastes, pastes) != pastes;
+            view.save_draft(pasted, cx);
+        })
+        .detach();
+        cx.observe(&folder, |view, _, cx| view.save_draft(false, cx))
+            .detach();
         cx.observe_in(&session, w, |view, session, w, cx| {
             let state = session.read(cx).state.clone();
             view.refresh(state, w, cx);
@@ -155,8 +184,15 @@ impl DownloadsView {
             modal: cx.focus_handle(),
             selected: None,
             sheet: None,
+            draft_id: None,
             url,
+            url_pastes: 0,
             folder,
+            file_action: cx.focus_handle(),
+            quality_action: cx.focus_handle(),
+            variant_action: cx.focus_handle(),
+            panel_height: (surface == Surface::Panel).then(|| w.viewport_size().height),
+            requested_panel_height: None,
             query,
             list: ScrollHandle::new(),
             message: None,
@@ -185,16 +221,18 @@ impl DownloadsView {
         cx.notify();
     }
 
-    fn save_draft(&self, cx: &mut Context<Self>) {
+    fn save_draft(&self, pasted: bool, cx: &mut Context<Self>) {
         if self.sheet != Some(Sheet::Add) {
             return;
         }
+        let url = self.url.read(cx).content.to_string();
+        let folder = self.folder.read(cx).content.to_string();
         self.session.update(cx, |s, cx| {
-            if let Some(draft) = &mut s.draft
-                && !draft.submitting
+            if s.draft
+                .as_ref()
+                .is_some_and(|d| Some(d.id) == self.draft_id)
             {
-                draft.url = self.url.read(cx).content.to_string();
-                draft.folder = self.folder.read(cx).content.to_string();
+                s.edit_draft(url, folder, pasted, cx);
             }
         });
     }
@@ -218,9 +256,10 @@ impl DownloadsView {
         if next == Some(Sheet::Add)
             && let Some(draft) = &session.draft
         {
-            let url = changed.then(|| draft.url.clone());
+            let url = (changed || self.draft_id != Some(draft.id)).then(|| draft.url.clone());
             let folder = (self.folder.read(cx).content.as_str() != draft.folder)
                 .then(|| draft.folder.clone());
+            self.draft_id = Some(draft.id);
             if let Some(url) = url {
                 self.url.update(cx, |field, cx| field.set(url, w, cx));
                 self.url.read(cx).focus_handle(cx).focus(w, cx);
@@ -229,10 +268,56 @@ impl DownloadsView {
                 self.folder.update(cx, |field, cx| field.set(folder, w, cx));
             }
         } else if changed {
+            self.draft_id = None;
             if next.is_some() {
                 self.focus_modal(w, cx);
             } else {
                 self.focus.focus(w, cx);
+            }
+        }
+        self.resize_media_panel(w, cx);
+    }
+
+    fn resize_media_panel(&mut self, w: &mut Window, cx: &App) {
+        let Some(base) = self.panel_height.filter(|height| *height > px(0.)) else {
+            return;
+        };
+        let mut height = base;
+        if self.sheet == Some(Sheet::Add)
+            && let Some(draft) = &self.session.read(cx).draft
+            && let Stage::Ready(options) = &draft.media
+        {
+            let (choice, _) = options.picked();
+            let variants = options
+                .choices()
+                .get(choice)
+                .map_or(0, |c| c.variants.len());
+            let visible_choices = match options.picker {
+                Some(Picker::Quality) => options.choices().len(),
+                Some(Picker::Variant) => variants,
+                None => 0,
+            };
+            let list = if visible_choices > 0 {
+                4 + 32 * visible_choices.min(4)
+            } else {
+                0
+            };
+            let required = 438
+                + list
+                + 40 * usize::from(options.advanced)
+                + 84 * usize::from(draft.folder_open);
+            height = height.max(px(required as f32));
+            if let Some(display) = w.display(cx) {
+                let area = display.visible_bounds();
+                let available = area.bottom() - w.bounds().top().max(area.top()) - px(6.);
+                height = height.min(available.max(base));
+            }
+        }
+        if self.requested_panel_height != Some(height) {
+            self.requested_panel_height = Some(height);
+            let width = w.viewport_size().width;
+            if w.viewport_size().height != height {
+                w.resize(size(width, height));
             }
         }
     }
@@ -349,7 +434,7 @@ impl DownloadsView {
     }
 
     fn close(&mut self, w: &mut Window, cx: &mut Context<Self>) -> bool {
-        self.save_draft(cx);
+        self.save_draft(false, cx);
         if self.surface != Surface::Panel {
             let size = w.viewport_size();
             self.send(
@@ -386,15 +471,83 @@ impl DownloadsView {
             }
             Dismiss => self.dismiss(w, cx),
             Browse => self.session.update(cx, Session::browse),
-            Submit | SetDefault if self.sheet == Some(Sheet::Add) => {
-                self.save_draft(cx);
+            ToggleFolder if self.sheet == Some(Sheet::Add) => {
+                let focus = self.session.update(cx, |s, cx| {
+                    if let Some(draft) = &mut s.draft {
+                        draft.folder_open = !draft.folder_open;
+                        cx.notify();
+                        draft.folder_open
+                    } else {
+                        false
+                    }
+                });
+                if focus {
+                    cx.on_next_frame(w, |view, w, cx| {
+                        if view.sheet == Some(Sheet::Add) {
+                            view.folder.read(cx).focus_handle(cx).focus(w, cx);
+                        }
+                    });
+                }
+            }
+            Submit | SubmitMedia | SetDefault if self.sheet == Some(Sheet::Add) => {
+                self.save_draft(false, cx);
                 if a == Submit && brook::parse_url(self.url.read(cx).content.as_str()).is_err() {
                     self.url.read(cx).focus_handle(cx).focus(w, cx);
                     self.toast("Enter an HTTP or HTTPS URL", cx);
                     return;
                 }
-                self.session
-                    .update(cx, |s, cx| s.submit(a == SetDefault, cx));
+                let submission = match a {
+                    Submit => Submission::File,
+                    SubmitMedia => Submission::Media,
+                    SetDefault => Submission::Folder,
+                    _ => unreachable!(),
+                };
+                self.session.update(cx, |s, cx| s.submit(submission, cx));
+            }
+            AnalyzeMedia | InstallMedia | CancelMedia if self.sheet == Some(Sheet::Add) => {
+                self.save_draft(false, cx);
+                self.session.update(cx, |s, cx| match a {
+                    AnalyzeMedia => s.analyze_media(cx),
+                    InstallMedia => s.install_media(cx),
+                    CancelMedia => s.cancel_media(cx),
+                    _ => unreachable!(),
+                });
+                if a == CancelMedia {
+                    self.url.read(cx).focus_handle(cx).focus(w, cx);
+                }
+            }
+            MediaMode(_) | MediaAdvanced | MediaPicker(_) | MediaPick(..)
+                if self.sheet == Some(Sheet::Add) =>
+            {
+                let changed = self.session.update(cx, |s, cx| {
+                    let Some(draft) = s.draft.as_mut().filter(|d| !d.submitting) else {
+                        return false;
+                    };
+                    let Stage::Ready(options) = &mut draft.media else {
+                        return false;
+                    };
+                    match a {
+                        MediaMode(audio) => options.set_mode(audio),
+                        MediaAdvanced => {
+                            options.advanced = !options.advanced;
+                            options.picker = None;
+                        }
+                        MediaPicker(picker) => {
+                            options.picker = (options.picker != Some(picker)).then_some(picker)
+                        }
+                        MediaPick(picker, index) => options.pick(picker, index),
+                        _ => unreachable!(),
+                    }
+                    cx.notify();
+                    true
+                });
+                if changed && let MediaPick(picker, _) = a {
+                    match picker {
+                        Picker::Quality => &self.quality_action,
+                        Picker::Variant => &self.variant_action,
+                    }
+                    .focus(w, cx);
+                }
             }
             Menu(id) => {
                 self.selected = Some(id);
@@ -437,23 +590,26 @@ impl DownloadsView {
                         Decision::Remove
                     }),
                     Main(_) if d.status == Status::Canceled || d.missing => {
-                        if !d.folder.is_dir() {
-                            self.session.update(cx, |s, cx| {
-                                s.new_download(
-                                    Some((d.url.clone(), d.folder.display().to_string())),
-                                    cx,
-                                )
-                            });
+                        if !d.folder.is_dir()
+                            || d.media.is_some() && !self.session.read(cx).media_installed
+                        {
+                            self.session
+                                .update(cx, |s, cx| s.new_download(Some(&d), cx));
                             shell::dispatch(tray::Event::Show, cx);
                         } else {
-                            self.send(
-                                Command::Add {
+                            let command = match &d.media {
+                                Some(selection) => Command::AddMedia {
+                                    url: d.url.clone(),
+                                    folder: d.folder.clone(),
+                                    selection: selection.clone(),
+                                },
+                                None => Command::Add {
                                     url: d.url.clone(),
                                     folder: d.folder.clone(),
                                     set_default: false,
                                 },
-                                cx,
-                            )
+                            };
+                            self.send(command, cx);
                         }
                         None
                     }
@@ -481,7 +637,10 @@ impl DownloadsView {
                 if let Some(dec) = decision {
                     let ask = match dec {
                         Decision::Pause => {
-                            !d.parallel() && d.status != Status::Queued && d.retry_after.is_none()
+                            d.media.is_none()
+                                && !d.parallel()
+                                && d.status != Status::Queued
+                                && d.retry_after.is_none()
                         }
                         Decision::Restart => true,
                         _ => d.would_lose_progress() || d.status.busy(),
@@ -519,6 +678,9 @@ impl DownloadsView {
                 self.session
                     .update(cx, |s, cx| s.updates(a == CheckUpdates, cx));
                 shell::dispatch(tray::Event::Show, cx);
+            }
+            CheckMediaUpdates if self.sheet == Some(Sheet::Updates) => {
+                self.session.update(cx, Session::check_media_updates);
             }
             Releases if self.sheet == Some(Sheet::Updates) => {
                 cx.open_url("https://github.com/shpaker/brook/releases")
@@ -594,7 +756,7 @@ impl DownloadsView {
                 if self.surface == Surface::Panel
                     && matches!(self.sheet, None | Some(Sheet::Add)) =>
             {
-                self.save_draft(cx);
+                self.save_draft(false, cx);
                 w.remove_window();
                 return;
             }
@@ -608,7 +770,32 @@ impl DownloadsView {
                     Act::Clear
                 }
             }
-            "enter" if self.sheet == Some(Sheet::Add) && editing => Act::Submit,
+            "enter" if self.sheet == Some(Sheet::Add) && editing => {
+                if [&self.url, &self.folder].into_iter().any(|field| {
+                    let field = field.read(cx);
+                    field.focus_handle(cx).is_focused(w) && field.composing()
+                }) {
+                    return;
+                }
+                let session = self.session.read(cx);
+                let Some(draft) = &session.draft else { return };
+                if let Some(action) = draft.primary() {
+                    if action == Act::SubmitMedia && !session.media_installed {
+                        return;
+                    }
+                    action
+                } else {
+                    if !draft.submitting
+                        && !draft.picking
+                        && draft.kind == Kind::Unknown
+                        && matches!(draft.media, Stage::Address)
+                    {
+                        self.file_action.focus(w, cx);
+                        cx.stop_propagation();
+                    }
+                    return;
+                }
+            }
             _ if self.sheet.is_some() => return,
             "up" | "down" => {
                 let rows = self.rows(cx);
