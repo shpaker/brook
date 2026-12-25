@@ -753,10 +753,14 @@ impl DownloadsView {
                 return;
             }
             "escape"
-                if self.surface == Surface::Panel
-                    && matches!(self.sheet, None | Some(Sheet::Add)) =>
+                if self.sheet == Some(Sheet::Add)
+                    && let Some(Stage::Ready(options)) =
+                        self.session.read(cx).draft.as_ref().map(|d| &d.media)
+                    && let Some(picker) = options.picker =>
             {
-                self.save_draft(false, cx);
+                Act::MediaPicker(picker)
+            }
+            "escape" if self.surface == Surface::Panel && self.sheet.is_none() => {
                 w.remove_window();
                 return;
             }

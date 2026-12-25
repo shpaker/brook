@@ -709,6 +709,9 @@ impl DownloadsView {
             .gap_2();
         let session = self.session.read(cx);
         let exiting = session.locked();
+        let can_cancel = sheet == Sheet::Add
+            && !exiting
+            && session.draft.as_ref().is_some_and(|d| !d.submitting);
         let media_ready = sheet == Sheet::Add
             && session
                 .draft
@@ -809,6 +812,7 @@ impl DownloadsView {
                                 actions = actions.child("Checking media tools…")
                             }
                             Some(MediaTask::Installing) => {
+                                body = body.child("Media tools will finish installing even if you cancel this download.");
                                 actions = actions.child("Installing media tools…")
                             }
                             Some(MediaTask::Updating) => {
@@ -827,18 +831,14 @@ impl DownloadsView {
                             }
                         }
                     } else {
-                        if matches!(draft.media, Stage::Address) {
-                            actions = actions.child(text_button(Act::Dismiss, "Cancel", t, cx));
-                        }
                         actions = match (&draft.media, draft.kind) {
                             (Stage::Analyze(_), _) => {
                                 actions.child(text_button(Act::CancelMedia, "Stop analysis", t, cx))
                             }
-                            (Stage::Ready(_), _) => actions
-                                .child(text_button(Act::CancelMedia, "Back", t, cx))
-                                .child(blue(Act::SubmitMedia, "Download", t, cx)),
-                            (Stage::Replay(_), _) => actions
-                                .child(text_button(Act::Dismiss, "Cancel", t, cx))
+                            (Stage::Ready(_) | Stage::Replay(_), _) => actions
+                                .when(media_ready, |a| {
+                                    a.child(text_button(Act::CancelMedia, "Back", t, cx))
+                                })
                                 .child(blue(Act::SubmitMedia, "Download", t, cx)),
                             (Stage::Address, Kind::Media) => actions
                                 .child(text_button(Act::Submit, "Download file", t, cx))
@@ -1167,9 +1167,15 @@ impl DownloadsView {
             .child(
                 div()
                     .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_between()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_size(px(17.))
-                    .child(title),
+                    .child(title)
+                    .when(can_cancel, |header| {
+                        header.child(tool(Act::Dismiss, "x", "Cancel download", t, cx))
+                    }),
             )
             .child(
                 div()
