@@ -66,6 +66,7 @@ actions!(
 pub(super) struct TextInput {
     focus_handle: FocusHandle,
     pub(super) content: SharedString,
+    pub(super) pastes: usize,
     placeholder: SharedString,
     selected_range: Range<usize>,
     selection_reversed: bool,
@@ -179,6 +180,7 @@ impl TextInput {
 
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            self.pastes = self.pastes.wrapping_add(1);
             self.replace_text_in_range(None, &text.replace("\n", " "), window, cx);
         }
     }
@@ -309,6 +311,10 @@ impl TextInput {
         self.is_selecting = false;
         window.notify_text_input_changed(&self.focus_handle);
         cx.notify();
+    }
+
+    pub(super) fn composing(&self) -> bool {
+        self.marked_range.is_some()
     }
 }
 
@@ -752,6 +758,7 @@ pub(super) fn field(label: &'static str, cx: &mut App) -> Entity<TextInput> {
     cx.new(|cx| TextInput {
         focus_handle: cx.focus_handle().tab_stop(true),
         content: "".into(),
+        pastes: 0,
         placeholder: label.into(),
         selected_range: 0..0,
         selection_reversed: false,

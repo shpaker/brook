@@ -1,3 +1,5 @@
+pub(crate) mod media;
+
 use std::ops::Range;
 use std::time::{
     Duration,
@@ -20,8 +22,15 @@ use url::Url;
 use crate::files;
 
 pub fn parse_url(input: &str) -> Result<Url> {
+    let mut url = media_url(input)?;
+    url.set_fragment(None);
+    Ok(url)
+}
+
+// Some media pages identify the item in the fragment. Only strip it for HTTP.
+pub(crate) fn media_url(input: &str) -> Result<Url> {
     let s = input.trim();
-    let mut url = Url::parse(s).context("Enter an HTTP or HTTPS URL")?;
+    let url = Url::parse(s).context("Enter an HTTP or HTTPS URL")?;
     ensure!(
         matches!(url.scheme(), "http" | "https")
             && s.get(url.scheme().len()..)
@@ -32,7 +41,6 @@ pub fn parse_url(input: &str) -> Result<Url> {
             && !s.chars().any(|c| c.is_control() || c.is_whitespace()),
         "Enter an HTTP or HTTPS URL"
     );
-    url.set_fragment(None);
     Ok(url)
 }
 

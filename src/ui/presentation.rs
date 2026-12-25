@@ -74,6 +74,7 @@ pub(super) fn primary(d: &Download) -> (&'static str, &'static str) {
             ("rotate-ccw", "Download again")
         }
         Status::Completed => ("folder-open", "Show in folder"),
+        status if status.resumable() && d.needs_restart => ("rotate-ccw", "Restart…"),
         Status::Paused | Status::Interrupted => ("play", "Resume"),
         Status::Failed => ("rotate-ccw", "Retry"),
         Status::Pausing => ("pause", "Pausing…"),
@@ -121,7 +122,11 @@ pub(super) fn meta(d: &Download) -> String {
         {
             fields.push(format!("{:.0}%", p * 100.))
         }
-        fields.push(format!("{} of {size}", bytes(d.bytes)));
+        fields.push(if d.media.is_some() && d.total.is_none() {
+            format!("{} transferred", bytes(d.bytes))
+        } else {
+            format!("{} of {size}", bytes(d.bytes))
+        });
         if d.speed > 0 && d.status == Status::Downloading {
             fields.push(format!("{}/s", bytes(d.speed)))
         }

@@ -1,12 +1,20 @@
 # Brook
 
-Brook is a desktop download manager. Keep one Cargo package and one local process.
+Brook is a desktop download manager. Keep one Cargo package and one application process. Temporary child processes may inspect public media, transfer it and assemble the output. Stop them with their task. Keep ordinary file downloads independent of media tools.
+
+## Working approach
+
+- Read the affected code and check the working tree first. State assumptions that change behavior or risk. Resolve ambiguity from the project where possible and ask when the remaining choice matters.
+- For nontrivial changes, define the observable result and how to verify it. Reproduce a bug before fixing it. For refactors, compare behavior before and after.
+- Use the simplest change that covers the agreed cases. Reuse existing patterns. Avoid speculative features, configuration and abstractions.
+- Keep the diff focused. Preserve unrelated work and comments. Remove leftovers introduced by your own changes. Review the diff, run the relevant checks and fix failures. Report any unverified behavior.
 
 ## Code
 
 - Keep GPUI and OS integration in `main.rs`, `ui.rs`, `ui/` and `desktop.rs`. The library builds without the `desktop` feature. Send commands to the manager and render its snapshots.
 - Keep scheduling and state changes in the manager. Keep chunk arithmetic independent of I/O. Put HTTP response checks in `http.rs`, filesystem operations in `files.rs` and SQLite statements in `db.rs` or `db/`.
 - Protect existing files and partial progress. Confirm a chunk only after a complete, validated response and a successful disk sync. Require explicit confirmation before discarding progress.
+- Run media tools only from verified installations. Keep browser sessions and personal tool settings out of media requests. Never let a helper overwrite the only copy of a checkpoint or publish a file over an existing destination.
 - English is the project language. Use English for the UI, errors, logs, documentation, comments, workflows, development instructions, commits and release notes. Preserve license text and multilingual test data. Keep examples and regression tests in sync with behavior.
 
 ## Coordination

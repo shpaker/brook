@@ -54,8 +54,8 @@ pub fn icon(path: &Path) -> (&'static str, u32) {
         .to_lowercase();
     match ext.as_str() {
         "png" | "jpg" | "jpeg" | "gif" | "webp" | "avif" | "heic" => ("file-image", 0x209c85),
-        "mp4" | "mov" | "mkv" | "avi" | "webm" => ("file-video-camera", 0x8263dc),
-        "mp3" | "wav" | "flac" | "m4a" => ("file-music", 0xc75095),
+        "mp4" | "mov" | "mkv" | "avi" | "webm" | "flv" | "3gp" => ("file-video-camera", 0x8263dc),
+        "mp3" | "wav" | "flac" | "m4a" | "opus" | "ogg" | "aac" | "mka" => ("file-music", 0xc75095),
         "zip" | "tar" | "gz" | "7z" | "xz" | "rar" => ("file-archive", 0xd08b28),
         "iso" | "dmg" | "msi" | "pkg" | "exe" => ("file-box", 0x58789c),
         "rs" | "toml" | "json" | "css" | "html" => ("file-code", 0x647cad),

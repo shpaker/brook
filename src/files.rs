@@ -174,13 +174,13 @@ pub(crate) fn create(path: &Path, nonempty: bool) -> Result<file_id::FileId> {
 }
 
 #[cfg(unix)]
-fn identity(f: &File) -> Result<file_id::FileId> {
+pub(crate) fn identity(f: &File) -> Result<file_id::FileId> {
     use std::os::unix::fs::MetadataExt;
     let m = f.metadata()?;
     Ok(file_id::FileId::new_inode(m.dev(), m.ino()))
 }
 #[cfg(windows)]
-fn identity(f: &File) -> Result<file_id::FileId> {
+pub(crate) fn identity(f: &File) -> Result<file_id::FileId> {
     use std::os::windows::io::AsRawHandle;
 
     use windows_sys::Win32::Storage::FileSystem::{
@@ -357,27 +357,55 @@ pub(crate) fn verify(
             ensure!(actual.as_str() == digest, "Saved chunk changed");
         }
     } else if let Some(digest) = &part.stream_hash {
-        let mut hash = blake3::Hasher::new();
-        let mut buf = vec![0; 128 * 1024];
-        loop {
-            ensure!(!*stop.borrow(), "Stopped");
-            let n = file.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            hash.update(&buf[..n]);
-        }
-        ensure!(
-            hash.finalize().to_hex().as_str() == digest,
-            "Saved file changed"
-        );
+        verify_prefix(&mut file, digest, stop)?;
     }
     Ok(())
+}
+
+pub(crate) fn verify_prefix(
+    file: &mut File,
+    digest: &str,
+    stop: &tokio::sync::watch::Receiver<bool>,
+) -> Result<blake3::Hasher> {
+    let mut hash = blake3::Hasher::new();
+    let mut buf = vec![0; 128 * 1024];
+    loop {
+        ensure!(!*stop.borrow(), "Stopped");
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buf[..n]);
+    }
+    ensure!(
+        hash.finalize().to_hex().as_str() == digest,
+        "Saved file changed"
+    );
+    Ok(hash)
 }
 
 pub(crate) fn writer(p: &PartialFile) -> Result<File> {
     let len = p.plan.map(|plan| plan.total);
     checked_open(&p.path, p.identity, len, true)
+}
+
+pub(crate) fn media_writer(p: &PartialFile, bytes: u64) -> Result<File> {
+    checked_open(&p.path, p.identity, Some(bytes), true).context(InvalidPartial)
+}
+
+// Seal a prefix on pause or failure, or the whole output before publication.
+// The first write may change an empty file's identity on FAT.
+pub(crate) fn seal_media(part: &mut PartialFile, file: &mut File) -> Result<u64> {
+    file.sync_all()?;
+    let bytes = file.metadata()?.len();
+    file.rewind()?;
+    let mut hash = blake3::Hasher::new();
+    hash.update_reader(&mut *file)?;
+    ensure!(hash.count() == bytes, "Media file size changed");
+    part.identity = identity(file)?;
+    check(part, Some(bytes))?;
+    part.stream_hash = Some(hash.finalize().to_hex().to_string());
+    Ok(bytes)
 }
 
 pub(crate) fn discard_id(path: &Path, id: file_id::FileId) -> Result<()> {

@@ -2,6 +2,7 @@ pub(crate) mod requests;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 mod views;
 use std::time::{
     Duration,
@@ -14,6 +15,7 @@ use anyhow::{
     ensure,
 };
 use tokio::sync::{
+    Semaphore,
     mpsc,
     oneshot,
     watch,
@@ -44,6 +46,11 @@ pub enum Command {
         folder: PathBuf,
         set_default: bool,
     },
+    AddMedia {
+        url: String,
+        folder: PathBuf,
+        selection: crate::media::Selection,
+    },
     Pause(Uuid),
     Resume(Uuid),
     Retry(Uuid),
@@ -53,6 +60,14 @@ pub enum Command {
     SetFolder(PathBuf),
     WindowSize(u32, u32),
     PauseAll,
+}
+impl Command {
+    fn is_form(&self) -> bool {
+        matches!(
+            self,
+            Self::Add { .. } | Self::AddMedia { .. } | Self::SetFolder(_)
+        )
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -83,7 +98,7 @@ impl Snapshot {
 
 enum Request {
     Command {
-        command: Command,
+        command: Box<Command>,
         reply: Option<oneshot::Sender<Result<Option<Uuid>>>>,
     },
     Flush(oneshot::Sender<()>),
@@ -122,6 +137,7 @@ impl DownloadManager {
         let (output, updates) = watch::channel(snapshot.clone());
         let core = Core {
             db,
+            media_slot: Arc::new(Semaphore::new(1)),
             requests: requests::Queue::restore(&settings.cooldowns),
             settings,
             jobs,
@@ -149,22 +165,19 @@ impl DownloadManager {
     }
     pub fn send(&self, cmd: Command) -> Result<()> {
         self.enqueue(Request::Command {
-            command: cmd,
+            command: Box::new(cmd),
             reply: None,
         })
     }
 
-    /// Submit Add or SetFolder on the same queue as `send`. The reply follows
-    /// snapshot publication and contains the new or duplicate ID for Add.
+    /// Submit Add, AddMedia or SetFolder on the same queue as `send`. The reply
+    /// follows snapshot publication and contains the new or duplicate ID for additions.
     /// Form errors go to the caller alone. Dropping the receiver does not cancel the command.
     pub fn send_form(&self, command: Command) -> Result<oneshot::Receiver<Result<Option<Uuid>>>> {
-        ensure!(
-            matches!(command, Command::Add { .. } | Command::SetFolder(_)),
-            "Expected Add or SetFolder"
-        );
+        ensure!(command.is_form(), "Expected Add, AddMedia or SetFolder");
         let (reply, result) = oneshot::channel();
         self.enqueue(Request::Command {
-            command,
+            command: Box::new(command),
             reply: Some(reply),
         })?;
         Ok(result)
@@ -205,6 +218,7 @@ struct Running {
     sample: Instant,
     previous: u64,
     failed: Option<String>,
+    reserved: Option<(PathBuf, file_id::FileId)>,
 }
 impl Running {
     fn tick(&mut self, d: &mut Download) {
@@ -224,6 +238,7 @@ impl Running {
 
 struct Core {
     db: Db,
+    media_slot: Arc<Semaphore>,
     settings: Settings,
     jobs: Vec<Job>,
     running: HashMap<Uuid, Running>,
@@ -298,12 +313,12 @@ impl Core {
                 let _ = reply.send(());
                 return Ok(());
             }
-            Request::Command { command, reply } => (command, reply),
+            Request::Command { command, reply } => (*command, reply),
         };
         self.seq += 1;
         self.rebuild = true;
         self.dirty = true;
-        let form = matches!(command, Command::Add { .. } | Command::SetFolder(_));
+        let form = command.is_form();
         let result = self.command(command);
         if let Some(reply) = reply {
             // A quit request immediately after submission must see the new queue.
@@ -466,22 +481,18 @@ impl Core {
                 if set_default {
                     self.folder(folder.clone())?;
                 }
-                let view = Download::new(url, folder);
-                if let Some(id) = self.duplicate(&view) {
-                    return Ok(Some(id));
-                }
-                let id = view.id;
-                let job = Job {
-                    view,
-                    partial: None,
-                };
-                self.jobs.insert(0, job);
-                if let Err(e) = self.start(id, false) {
-                    self.jobs.remove(0);
-                    return Err(e);
-                }
-                self.snapshot.selection = Some((self.seq, id));
-                return Ok(Some(id));
+                return self.add(Download::new(url, folder)).map(Some);
+            }
+            AddMedia {
+                url,
+                folder,
+                selection,
+            } => {
+                selection.validate()?;
+                let mut view = Download::new(http::media_url(&url)?, files::folder(&folder)?);
+                view.name = selection.filename();
+                view.media = Some(selection);
+                return self.add(view).map(Some);
             }
             Pause(id) | Cancel(id) | Remove(id) | Resume(id) | Retry(id) | Restart(id) => id,
             WindowSize(..) => unreachable!(),
@@ -515,6 +526,25 @@ impl Core {
         }
         Ok(None)
     }
+    fn add(&mut self, view: Download) -> Result<Uuid> {
+        if let Some(id) = self.duplicate(&view) {
+            return Ok(id);
+        }
+        let id = view.id;
+        self.jobs.insert(
+            0,
+            Job {
+                view,
+                partial: None,
+            },
+        );
+        if let Err(e) = self.start(id, false) {
+            self.jobs.remove(0);
+            return Err(e);
+        }
+        self.snapshot.selection = Some((self.seq, id));
+        Ok(id)
+    }
     fn folder(&mut self, folder: PathBuf) -> Result<()> {
         self.settings.folder = folder.clone();
         self.db.settings(&self.settings)?;
@@ -528,6 +558,11 @@ impl Core {
                 && j.view.status.queued()
                 && j.view.url == d.url
                 && j.view.folder == d.folder
+                && match (&j.view.media, &d.media) {
+                    (None, None) => true,
+                    (Some(a), Some(b)) => a.same_output(b),
+                    _ => false,
+                }
         })?;
         let id = job.view.id;
         self.snapshot.selection = Some((self.seq, id));
@@ -600,9 +635,19 @@ impl Core {
                 sample: now,
                 previous: job.view.bytes,
                 failed: None,
+                reserved: None,
             },
         );
-        tokio::spawn(work.run(job.clone(), self.settings.policy, restart));
+        if job.view.media.is_some() {
+            tokio::spawn(work.run_media(
+                job.clone(),
+                restart,
+                self.db.root.clone(),
+                self.media_slot.clone(),
+            ));
+        } else {
+            tokio::spawn(work.run(job.clone(), self.settings.policy, restart));
+        }
         Ok(())
     }
     fn report(&mut self, id: Uuid, event: Event) -> Result<()> {
@@ -615,7 +660,9 @@ impl Core {
         let r = self.running.get_mut(&id).context("Download has stopped")?;
         if let Event::Create(nonempty, ack) = event {
             if !*r.stop.borrow() {
-                let _ = ack.send(self.db.create(&self.jobs[idx], nonempty)?);
+                let reserved = self.db.create(&self.jobs[idx], nonempty)?;
+                r.reserved = Some(reserved.clone());
+                let _ = ack.send(reserved);
             }
             return Ok(());
         }
@@ -641,18 +688,21 @@ impl Core {
                 d.elapsed_ms = 0;
                 d.attempts = d.attempts.map(|n| n + 1);
                 r.previous = 0;
+                r.restart = false;
             }
             d.needs_restart = false;
             d.status = Status::Downloading;
             d.error = None;
-            let old = j.partial.replace(*part);
+            if part.complete {
+                d.bytes = total.context("Missing assembled file size")?;
+            }
+            let old = j.partial.take().filter(|p| p.path != part.path);
+            j.partial = Some(*part);
             j.checkpoint();
-            self.db
-                .replace(&j, if r.restart { old.as_ref() } else { None })?;
+            self.db.replace(&j, old.as_ref())?;
+            r.reserved = None;
             self.jobs[idx] = j;
-            if r.restart
-                && let Some(p) = old
-            {
+            if let Some(p) = old {
                 self.cleanup(&p);
             }
             let _ = ack.send(());
@@ -662,6 +712,22 @@ impl Core {
         let d = &mut job.view;
         r.tick(d);
         match event {
+            Event::MediaSaved {
+                bytes,
+                digest,
+                identity,
+                validator,
+                ack,
+            } => {
+                let p = job.partial.as_mut().context("Missing media file")?;
+                p.identity = identity;
+                p.stream_hash = Some(digest);
+                p.etag = validator;
+                d.bytes = bytes;
+                self.db.save(job)?;
+                let _ = ack.send(());
+                return Ok(());
+            }
             Event::StreamHash(hash, identity) => {
                 let p = job.partial.as_mut().context("Missing partial file")?;
                 p.stream_hash = Some(hash);
@@ -669,7 +735,11 @@ impl Core {
             }
             Event::Progress(i, n) => {
                 let old = r.live.insert(i, n).unwrap_or_default();
-                d.bytes = d.bytes.saturating_sub(old) + n;
+                d.bytes = if d.media.is_some() {
+                    n
+                } else {
+                    d.bytes.saturating_sub(old) + n
+                };
                 if d.status != Status::Pausing {
                     d.status = Status::Downloading;
                     d.error = None;
@@ -716,6 +786,11 @@ impl Core {
             .remove(&job.view.id)
             .context("Download stopped")?;
         run.tick(&mut job.view);
+        if let Some((path, identity)) = run.reserved {
+            // A pause or failed conversion can leave a newly reserved file
+            // outside the job. The journal retries cleanup if it is in use.
+            let _ = self.db.cleanup(&path, identity);
+        }
         job.checkpoint();
         let d = &mut job.view;
         if run.cancel {
@@ -768,7 +843,8 @@ impl Core {
             Err(e) => {
                 let paused = d.status == Status::Pausing;
                 let changed = e.is::<http::Changed>() || e.is::<files::InvalidPartial>();
-                if let Some(reason) = e.downcast_ref::<http::Changed>()
+                if d.media.is_none()
+                    && let Some(reason) = e.downcast_ref::<http::Changed>()
                     && let Some(part) = &mut job.partial
                 {
                     part.single_on_restart = true;
@@ -782,17 +858,22 @@ impl Core {
                         return self.start(id, true);
                     }
                 }
-                let stream = job
-                    .partial
-                    .as_ref()
-                    .is_some_and(|p| p.plan.is_none() && !p.complete);
+                let stream = d.media.is_none()
+                    && job
+                        .partial
+                        .as_ref()
+                        .is_some_and(|p| p.plan.is_none() && !p.complete);
                 d.needs_restart |=
-                    (!paused && changed && job.partial.is_some()) || (stream && d.bytes > 0);
+                    ((!paused || d.media.is_some()) && changed && job.partial.is_some())
+                        || (stream && d.bytes > 0);
                 let discard = stream && d.bytes == 0;
                 let exhausted = run.failures.exhausted();
                 d.set_status(if paused {
                     Status::Paused
-                } else if exhausted || d.parallel() && (changed || http::transient(&e)) {
+                } else if exhausted
+                    || d.parallel() && (changed || http::transient(&e))
+                    || d.media.is_some() && (d.bytes > 0 || d.needs_restart)
+                {
                     Status::Interrupted
                 } else {
                     Status::Failed
@@ -820,3 +901,5 @@ impl Core {
 
 #[cfg(test)]
 mod measure;
+#[cfg(test)]
+mod media_tests;

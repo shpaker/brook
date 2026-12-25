@@ -5,6 +5,8 @@ mod download;
 mod files;
 mod http;
 mod manager;
+pub mod media;
+pub mod media_tools;
 mod transfer;
 
 pub use download::{

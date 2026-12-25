@@ -1,6 +1,6 @@
 # Brook architecture
 
-One Cargo package contains a [GPUI desktop application](../src/main.rs) and a [headless engine](../src/lib.rs). Both run locally in one process. Build with `--no-default-features` to test the engine without GPUI.
+One Cargo package contains a [GPUI desktop application](../src/main.rs) and a [headless engine](../src/lib.rs). Both run locally in one application process. Only media operations can start temporary download helpers. Build with `--no-default-features` to test the engine without GPUI.
 
 ```text
 GPUI  ── Command ──► DownloadManager ──► Transfer ──► HTTP and disk
@@ -12,6 +12,12 @@ GPUI  ── Command ──► DownloadManager ──► Transfer ──► HTTP
 The [manager](../src/manager.rs) serializes commands and events and owns the database connection. The watch channel publishes the newest snapshot. Its Downloads collection preserves indexing and ordered iteration, sharing an immutable base with an index and recent results across progress ticks. Active records overlay that base. Structural changes rebuild the index.
 
 [Chunk arithmetic](../src/chunks.rs) is independent of I/O. [Transfers](../src/transfer.rs) request permits before each HTTP operation, including redirects. [Response validation](../src/http.rs) handles validators, ranges, redirects and Retry-After. The [scheduler](../src/manager/requests.rs) updates origin limits and persists [cooldowns](chunking.md#rate-limits). File ownership and publication belong to [files.rs](../src/files.rs).
+
+## Public media
+
+[Local classification](../src/media.rs) only suggests which controls to show. Analysis runs in the background using a verified [tool bundle](media-tools.md). The manager persists the selected track IDs, format properties, original link and catalog revision. Session cookies and resolved stream URLs are excluded. The next attempt resolves the original link again.
+
+The [media transfer](../src/transfer/media.rs) takes a single shared permit. Direct tracks use the [media HTTP client](../src/http/media.rs). Fragmented tracks and tracks requiring temporary cookies issued to the anonymous extractor stream through yt-dlp using the same analysis. Brook never imports browser cookies. These requests are separate from the parallel file scheduler and its automatic rate limit retries. The [process wrapper](../src/media/process.rs) drains bounded output, ignores personal yt-dlp settings and stops the helper group on cancellation. Deno can run extractor scripts. FFmpeg receives a separate output handle reserved by the manager. Only Brook publishes the finished file.
 
 ## Desktop lifetime
 
