@@ -76,8 +76,9 @@ Use [WCAG 2.2](https://www.w3.org/TR/WCAG22/) as a reference for contrast, keybo
 | Area | Regression to check |
 | --- | --- |
 | Tray and queue | Open the menu with the keyboard. Move between commands with the arrows. The information icon opens About and an available update has its own action. |
-| New download and media | The **×** button and Esc clear the draft. Back returns to the address. Esc closes an expanded quality or format picker first. Hiding the tray panel keeps the draft. |
+| New download and media | The **×** button and Esc clear the draft. Back returns to the address. Tab to an option in the quality or format picker. Esc returns focus to the picker and a second Esc clears the draft. Hiding the tray panel keeps the draft. |
 | Library | Select a row, search for a different file and move focus out of the field. The hidden file must never respond to a shortcut. Open the menu of an active item, then pause it from the queue. The menu must close when its actions change. Clear a filtered result and verify that the other records and all files remain. |
+| Keyboard and accessibility | Press Space and Enter on the automatic update switch. Each press must toggle it once. Activate a missing file in the Library with a screen reader and verify that Details opens. |
 | Details and confirmation | Read long paths at the minimum width. Check the status appears once and destructive buttons have legible white labels in both themes. |
 | Settings and About | Reopen both windows twice. Cancel folder selection, then save a valid change and restart. Check that the same preferences appear and the version matches the installed build. |
 | Updates and quit | Check the automatic update setting across windows. Cancel a quit prompt and verify the active queue and open draft remain available. |

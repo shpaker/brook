@@ -916,6 +916,7 @@ impl DownloadsView {
                 return;
             }
             _ if editing => return,
+            "enter" | "space" if !self.focus.is_focused(w) => return,
             _ => {
                 let Some(id) = self.selected else { return };
                 if !self.rows().iter().any(|d| d.id == id) {

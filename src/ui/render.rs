@@ -104,12 +104,6 @@ fn button(
             cx.stop_propagation();
             s.act(action, e.position().y.into(), w, cx)
         }))
-        .on_key_down(cx.listener(move |s, e: &KeyDownEvent, w, cx| {
-            if matches!(e.keystroke.key.as_str(), "enter" | "space") {
-                cx.stop_propagation();
-                s.act(action, 80., w, cx)
-            }
-        }))
 }
 fn tool(
     action: Act,
@@ -445,6 +439,12 @@ impl DownloadsView {
                     .role(Role::Button)
                     .aria_label(SharedString::from(accessible_name))
                     .aria_selected(selected)
+                    .when(self.history() && self.sheet.is_none(), |row| {
+                        let view = cx.entity().downgrade();
+                        row.on_a11y_action(AccessibleAction::Click, move |_, w, cx| {
+                            let _ = view.update(cx, |s, cx| s.act(Act::Row(id), 0., w, cx));
+                        })
+                    })
                     .flex_1()
                     .min_w_0()
                     .flex()

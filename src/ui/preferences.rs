@@ -410,12 +410,6 @@ fn control(
         .focus_visible(|v| v.border_color(rgb(theme.accent)))
         .hover(move |v| v.bg(rgb(theme.hover)))
         .on_click(cx.listener(move |view, _, _, cx| view.act(action, cx)))
-        .on_key_down(cx.listener(move |view, e: &KeyDownEvent, _, cx| {
-            if matches!(e.keystroke.key.as_str(), "enter" | "space") {
-                view.act(action, cx);
-                cx.stop_propagation();
-            }
-        }))
 }
 
 fn outlined(control: Stateful<Div>, theme: Theme) -> Stateful<Div> {
