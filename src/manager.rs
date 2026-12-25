@@ -98,7 +98,7 @@ impl Snapshot {
 
 enum Request {
     Command {
-        command: Command,
+        command: Box<Command>,
         reply: Option<oneshot::Sender<Result<Option<Uuid>>>>,
     },
     Flush(oneshot::Sender<()>),
@@ -165,7 +165,7 @@ impl DownloadManager {
     }
     pub fn send(&self, cmd: Command) -> Result<()> {
         self.enqueue(Request::Command {
-            command: cmd,
+            command: Box::new(cmd),
             reply: None,
         })
     }
@@ -177,7 +177,7 @@ impl DownloadManager {
         ensure!(command.is_form(), "Expected Add, AddMedia or SetFolder");
         let (reply, result) = oneshot::channel();
         self.enqueue(Request::Command {
-            command,
+            command: Box::new(command),
             reply: Some(reply),
         })?;
         Ok(result)
@@ -313,7 +313,7 @@ impl Core {
                 let _ = reply.send(());
                 return Ok(());
             }
-            Request::Command { command, reply } => (command, reply),
+            Request::Command { command, reply } => (*command, reply),
         };
         self.seq += 1;
         self.rebuild = true;
