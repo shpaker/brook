@@ -24,7 +24,8 @@ App
 | [ui.rs](../src/ui.rs) | Handle input and row actions. Each view owns its selection, scroll position, focus, search query and local menus. |
 | [render.rs](../src/ui/render.rs) and [input.rs](../src/ui/input.rs) | Draw shared controls, rows, menus and sheets. Keep GPUI text fields and cursor state in their window. |
 | [library.rs](../src/ui/library.rs) and [render/library.rs](../src/ui/render/library.rs) | Filter downloads by status, navigate between filters and draw visible rows in a uniform list. |
-| [preferences.rs](../src/ui/preferences.rs) | Present the default folder, update preferences, current version and repository link in dedicated windows. |
+| [preferences.rs](../src/ui/preferences.rs) and [settings.rs](../src/ui/settings.rs) | Present the default folder, notification and update preferences, current version and repository link. Store the two switches independently in the profile. |
+| [notifications.rs](../src/ui/notifications.rs) | Format download results for the system notification center and recover the download ID on activation. |
 | [presentation.rs](../src/ui/presentation.rs) | Derive the tray status and header speed from the same snapshot. Format row labels, sizes, dates and progress. |
 | [tray.rs](../src/ui/tray.rs) | Define events, menu commands, status and icon artwork shared by both adapters. |
 | [desktop.rs](../src/desktop.rs) and [update.rs](../src/ui/update.rs) | Open or reveal files, supply assets and handle platform-specific update operations. |
@@ -38,7 +39,7 @@ A tray click, a menu choice or a shortcut enters the shell through the same even
 | Panel | Compact queue and five recent results | Hide the panel and keep the session. Losing focus also hides it, except during folder selection. |
 | Main | The same queue in a regular, resizable window | Request a safe exit. Offer to minimize while downloading so the queue stays accessible without a tray. |
 | Library | Searchable history with status filters | Release this window only. Keep the saved Main dimensions. |
-| Settings | Default folder and update controls | Keep saved preferences and any open draft. |
+| Settings | Default folder, download notifications and update controls | Keep saved preferences and any open draft. |
 | About Brook | Version and repository link | Release this window only. |
 
 The [macOS and Windows adapter](../src/ui/tray/native.rs) converts the tray icon position to logical coordinates on its display. The shell fits the panel to the visible area and centers it when the host supplies no anchor. The [Linux adapter](../src/ui/tray/linux.rs) registers a StatusNotifierItem on a worker thread. Wayland controls final placement. Missing or timed-out registration, lost tray service or a panel creation error opens Main with the existing session.
@@ -63,6 +64,12 @@ The session performs analysis off the UI thread and discards results for replace
 
 The watch channel can skip intermediate snapshots. For Add, AddMedia and SetFolder, `send_form` puts the command on the normal queue and returns a one-shot reply after snapshot publication. The form uses that reply to show an error or accept the result, even if its window closed in the meantime.
 
+## Download notifications
+
+The session calls `DownloadManager::subscribe_outcomes` once at startup. This stream delivers each new completed, failed or interrupted attempt, including media downloads and explicit retries. It never replays recovered history. Successful publication includes the database commit. Waiting, automatic fallback, pause and cancellation do not produce notifications.
+
+The shell checks whether the queue or Library has focus. With neither active and notifications enabled, the session posts the result and file name through GPUI. Each attempt has a distinct tag containing the download ID. A click flushes pending manager commands before opening or reusing the Library. The Library clears only filters and queries that hide the target, then selects it and scrolls it into view. If the download has been removed, the Library opens without a selection.
+
 ## Quit and installation
 
 Before deciding whether to quit, the session locks new actions and calls `flush_commands`. The manager publishes the effect of earlier commands, including a resume sent immediately before quit. Active downloads and unsaved changes require confirmation. Before a confirmed quit or update, the session checks again for newly active downloads. It sends PauseAll and waits for a snapshot with pause acknowledged, no active transfers and no unsaved changes. Application shutdown drops the tray and joins the manager.
@@ -81,6 +88,7 @@ Use [WCAG 2.2](https://www.w3.org/TR/WCAG22/) as a reference for contrast, keybo
 | Keyboard and accessibility | Press Space and Enter on the automatic update switch. Each press must toggle it once. Activate a missing file in the Library with a screen reader and verify that Details opens. |
 | Details and confirmation | Read long paths at the minimum width. Check the status appears once and destructive buttons have legible white labels in both themes. |
 | Settings and About | Reopen both windows twice. Cancel folder selection, then save a valid change and restart. Check that the same preferences appear and the version matches the installed build. |
+| Notifications | Start a slow local download and close every window. Click the system alert and verify the selected Library row. Repeat with a hidden result and a removed result. Check that focusing either download window or turning off **Download notifications** suppresses new alerts. Restart to verify the preference and silent history. |
 | Updates and quit | Check the automatic update setting across windows. Cancel a quit prompt and verify the active queue and open draft remain available. |
 
 ## Extending the frontend
@@ -88,5 +96,7 @@ Use [WCAG 2.2](https://www.w3.org/TR/WCAG22/) as a reference for contrast, keybo
 Add a cross-window action to the shell event path. Put shared state in the session and window-local interaction in the view. Add queue behavior to the manager and expose it through commands and snapshots. Keep platform callbacks independent of download logic.
 
 For manual checks, use a temporary `BROOK_APP_DIR`, a separate download directory and a local HTTP fixture. Open history twice, return to a draft after hiding the panel, remove a row while its menu is open in the other window, and quit immediately after Resume. Verify that a download completes byte for byte with every window closed. Repeat startup without a tray and verify the queue remains reachable.
+
+Test notifications from the packaged app on each platform. On macOS use `just app` and launch `Brook.app` since GPUI skips notifications outside an application bundle. On Windows run the extracted executable. On Linux use a desktop session with a notification service. Check that blocking notifications in the OS leaves downloads and the tray usable.
 
 Check the top-right **×** button in **New download** with an empty field, an invalid address, a file link, a media link and an unknown link. For the media case, copy a local `.m3u8` URL before opening the form and expand the folder control. Clear the clipboard before clicking **×**. Verify that the queue stays unchanged and reopening the form shows an empty field.

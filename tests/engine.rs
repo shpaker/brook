@@ -121,6 +121,70 @@ async fn form_replies_identify_each_add_even_when_watch_updates_coalesce() {
 }
 
 #[tokio::test]
+async fn outcomes_keep_every_live_attempt_without_replaying_history() {
+    let root = profile();
+    let downloads = tempdir().unwrap();
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(|r: &Request| match r.url.path() {
+            "/missing" => ResponseTemplate::new(404),
+            _ => ResponseTemplate::new(200).set_body_bytes("saved"),
+        })
+        .mount(&server)
+        .await;
+    let mut m = DownloadManager::open_in(root.path()).unwrap();
+    let mut outcomes = m.subscribe_outcomes().unwrap();
+    drop(m.subscribe_outcomes().unwrap());
+    for name in ["a", "b", "c", "d", "e", "f", "missing"] {
+        add(&m, downloads.path(), &format!("{}/{name}", server.uri()));
+    }
+
+    // Let more results accumulate than fit in the recent list before reading any.
+    let failed = {
+        let all_done = m.updates.wait_for(|s| s.downloads.len() == 7 && !s.busy());
+        let state = tokio::time::timeout(Duration::from_secs(10), all_done)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..7 {
+            let outcome = outcomes.try_recv().unwrap();
+            assert!(seen.insert(outcome.id));
+            let row = state.get(outcome.id).unwrap();
+            assert_eq!(outcome.name, row.name);
+            assert_eq!(outcome.status, row.status);
+            if row.name != "missing" {
+                assert_eq!(row.status, Status::Completed);
+            }
+        }
+        let failed = state
+            .downloads
+            .iter()
+            .find(|d| d.name == "missing")
+            .unwrap();
+        assert_eq!(failed.status, Status::Failed);
+        assert!(outcomes.is_empty());
+        failed.id
+    };
+    m.send(Command::Retry(failed)).unwrap();
+    wait(&mut m, |d| {
+        d.status == Status::Failed && d.attempts == Some(2)
+    })
+    .await;
+    let retry = outcomes.try_recv().unwrap();
+    assert_eq!(retry.id, failed);
+    assert_eq!(retry.status, Status::Failed);
+    assert!(outcomes.is_empty());
+    drop(m);
+    assert!(outcomes.recv().await.is_none());
+
+    let m = DownloadManager::open_in(root.path()).unwrap();
+    let fresh = m.subscribe_outcomes().unwrap();
+    m.flush_commands().unwrap().await.unwrap();
+    assert!(fresh.is_empty());
+}
+
+#[tokio::test]
 async fn quit_observes_an_ordinary_start_or_resume_before_the_next_progress_tick() {
     let root = profile();
     let downloads = tempdir().unwrap();
@@ -412,10 +476,12 @@ async fn cancel_during_retry() {
         .mount(&server)
         .await;
     let mut m = DownloadManager::open_in(dir.path()).unwrap();
+    let outcomes = m.subscribe_outcomes().unwrap();
     add(&m, dir.path(), &server.uri());
     let d = wait(&mut m, |d| d.status == Status::Waiting).await;
     m.send(Command::Cancel(d.id)).unwrap();
     wait(&mut m, |d| d.status == Status::Canceled).await;
+    assert!(outcomes.is_empty());
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(server.received_requests().await.unwrap().len(), 1);
 }
@@ -601,9 +667,12 @@ async fn rejected_if_match_without_saved_chunks_falls_back_to_one_full_response(
         .mount(&server)
         .await;
     let mut m = DownloadManager::open_in(root.path()).unwrap();
+    let mut outcomes = m.subscribe_outcomes().unwrap();
     add(&m, root.path(), &format!("{}/image+1.img.gz", server.uri()));
     let done = wait(&mut m, |d| !d.status.busy()).await;
     assert_eq!(done.status, Status::Completed);
+    assert_eq!(outcomes.try_recv().unwrap().status, Status::Completed);
+    assert!(outcomes.is_empty());
     assert!(!done.parallel() && !done.needs_restart);
     assert_eq!((done.saved, done.bytes), (0, (2 * MB) as u64));
     assert_eq!(fs::read(done.path()).unwrap(), vec![2; 2 * MB]);

@@ -75,6 +75,14 @@ impl Command {
     }
 }
 
+/// The result of one download attempt that completed or needs user action.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DownloadOutcome {
+    pub id: Uuid,
+    pub status: Status,
+    pub name: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct Snapshot {
     pub downloads: Downloads,
@@ -107,6 +115,7 @@ enum Request {
         reply: Option<oneshot::Sender<Result<Option<Uuid>>>>,
     },
     Flush(oneshot::Sender<()>),
+    Subscribe(mpsc::UnboundedSender<DownloadOutcome>),
 }
 
 pub struct DownloadManager {
@@ -148,6 +157,7 @@ impl DownloadManager {
             jobs,
             running: HashMap::new(),
             events,
+            subscribers: Vec::new(),
             client: http::client()?,
             snapshot,
             seq: 0,
@@ -173,6 +183,15 @@ impl DownloadManager {
             command: Box::new(cmd),
             reply: None,
         })
+    }
+
+    /// Receive live Completed, Failed and Interrupted outcomes in manager order.
+    /// Subscribe before submitting commands. History is never replayed and an
+    /// outcome can arrive before the corresponding snapshot is published.
+    pub fn subscribe_outcomes(&self) -> Result<mpsc::UnboundedReceiver<DownloadOutcome>> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.enqueue(Request::Subscribe(tx))?;
+        Ok(rx)
     }
 
     /// Submit Add, AddMedia or SetFolder on the same queue as `send`. The reply
@@ -248,6 +267,7 @@ struct Core {
     jobs: Vec<Job>,
     running: HashMap<Uuid, Running>,
     events: mpsc::UnboundedSender<(Uuid, Event)>,
+    subscribers: Vec<mpsc::UnboundedSender<DownloadOutcome>>,
     client: reqwest::Client,
     requests: requests::Queue,
     snapshot: Snapshot,
@@ -313,6 +333,11 @@ impl Core {
 
     fn handle_command(&mut self, request: Request, out: &watch::Sender<Snapshot>) -> Result<()> {
         let (command, reply) = match request {
+            Request::Subscribe(tx) => {
+                self.subscribers.retain(|s| !s.is_closed());
+                self.subscribers.push(tx);
+                return Ok(());
+            }
             Request::Flush(reply) => {
                 self.publish(out);
                 let _ = reply.send(());
@@ -423,6 +448,23 @@ impl Core {
         );
         out.send_replace(self.snapshot.clone());
         self.dirty = false;
+    }
+
+    fn emit_outcome(&mut self, idx: usize) {
+        let d = &self.jobs[idx].view;
+        if matches!(
+            d.status,
+            Status::Completed | Status::Failed | Status::Interrupted
+        ) {
+            self.subscribers.retain(|tx| {
+                tx.send(DownloadOutcome {
+                    id: d.id,
+                    status: d.status,
+                    name: d.name.clone(),
+                })
+                .is_ok()
+            });
+        }
     }
 
     fn notice(&mut self, msg: &str) {
@@ -622,8 +664,9 @@ impl Core {
         // A failed Completed transaction may leave only the final name
         // after an exclusive move, or a verified copy beside its source.
         if !restart && files::recover_published(job).unwrap_or(false) {
-            let part = self.db.complete(job)?;
-            self.cleanup(&part);
+            let part = self.db.complete(job);
+            self.emit_outcome(i);
+            self.cleanup(&part?);
             return Ok(());
         }
         let previous = job.view.clone();
@@ -673,6 +716,8 @@ impl Core {
         if let Event::End(res) = event {
             let result = self.finish(idx, res);
             self.jobs[idx].view.unsaved = result.is_err();
+            // Publication and automatic fallback can temporarily mark a job interrupted.
+            self.emit_outcome(idx);
             return result;
         }
         let r = self.running.get_mut(&id).context("Download has stopped")?;
