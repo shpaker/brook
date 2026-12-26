@@ -38,7 +38,19 @@ pub(super) struct Library {
     pub pending_clear: Vec<Uuid>,
 }
 
+pub(super) fn matches_search(search: &str, name: &str, domain: &str) -> bool {
+    search.is_empty()
+        || name.to_lowercase().contains(search)
+        || domain.to_lowercase().contains(search)
+}
+
 impl Library {
+    pub fn reveal_status(&mut self, status: Status) {
+        if !self.filter.includes(status) {
+            self.navigate(Act::Filter(Filter::Downloads));
+        }
+    }
+
     pub fn navigate(&mut self, action: Act) {
         let next = match action {
             Act::Filter(filter) if filter != self.filter => {
@@ -63,6 +75,21 @@ impl Library {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn revealing_a_result_preserves_matching_filters_and_allows_going_back() {
+        let mut library = Library::default();
+        library.navigate(Act::Filter(Filter::Completed));
+        library.reveal_status(Status::Completed);
+        assert_eq!(library.filter, Filter::Completed);
+        library.reveal_status(Status::Failed);
+        assert_eq!(library.filter, Filter::Downloads);
+        library.navigate(Act::Back);
+        assert_eq!(library.filter, Filter::Completed);
+        assert!(matches_search("file", "File.zip", "example.org"));
+        assert!(matches_search("org", "File.zip", "example.org"));
+        assert!(!matches_search("other", "File.zip", "example.org"));
+    }
 
     #[test]
     fn each_download_has_one_status_filter() {

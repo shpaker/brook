@@ -22,6 +22,12 @@ Click the icon again, press Esc on the queue or switch to another app to hide th
 
 On Linux, Brook uses StatusNotifierItem. If clicking the icon opens a menu, choose **Show Brook**. On Wayland the compositor places the panel. If the tray is unavailable, Brook opens the same queue in a regular window.
 
+## Download notifications
+
+When neither the queue nor the Library has focus, Brook sends a system notification for each download that finishes, fails or needs your attention. This includes video and audio. Pauses, cancellations and automatic retries are silent. Click a notification to select the download in the Library. Brook clears any search or filter that hides it.
+
+Notifications are on by default and include the file name, which may appear on the lock screen. Turn them off in **Settings → Downloads → Download notifications**. Delivery and click support depend on your desktop and system settings. On macOS, launch **Brook.app** and allow notifications when prompted. The first alert may be missed while you respond.
+
 ## Settings and About
 
 Open **Settings…** from the tray or **⋯** to choose a default folder and manage automatic updates for Brook and installed media tools. Changes take effect immediately. The folder applies to new downloads and leaves an existing draft alone. Choose **About Brook** or click the information icon in the queue for the installed version and a link to the [GitHub repository](https://github.com/shpaker/brook).

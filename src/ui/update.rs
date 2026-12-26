@@ -19,7 +19,6 @@ use anyhow::{
     Result,
     ensure,
 };
-use directories::ProjectDirs;
 use ed25519_dalek::pkcs8::DecodePublicKey;
 use ed25519_dalek::{
     Signature,
@@ -36,6 +35,8 @@ use sha2::{
     Digest,
     Sha256,
 };
+
+use super::settings::profile;
 
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
 const KEY: &str = include_str!("../../assets/update.pub");
@@ -56,41 +57,6 @@ pub(super) struct Package {
     pub version: Version,
     cache: File,
     digest: String,
-}
-
-fn profile() -> Result<PathBuf> {
-    if let Some(dir) = std::env::var_os("BROOK_APP_DIR").filter(|p| !p.is_empty()) {
-        return Ok(dir.into());
-    }
-    Ok(ProjectDirs::from("", "", "brook")
-        .context("No profile")?
-        .data_dir()
-        .to_owned())
-}
-
-fn preference() -> Result<PathBuf> {
-    Ok(profile()?.join("automatic-updates-off"))
-}
-
-pub(super) fn automatic() -> bool {
-    preference().is_ok_and(|p| {
-        p.symlink_metadata()
-            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-    })
-}
-
-pub(super) fn set_automatic(enabled: bool) -> Result<()> {
-    let path = preference()?;
-    if enabled {
-        ensure!(
-            path.symlink_metadata()?.is_file() && path.metadata()?.len() == 0,
-            "Invalid preference"
-        );
-        fs::remove_file(path)?;
-    } else {
-        File::create_new(path)?.sync_all()?;
-    }
-    Ok(())
 }
 
 #[derive(Deserialize)]
