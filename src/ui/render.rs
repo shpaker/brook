@@ -523,13 +523,18 @@ impl DownloadsView {
                         .child(speed),
                 )
             })
-            .child(
-                if matches!(self.session.read(cx).update, Update::Ready(_)) {
-                    blue(Act::Updates, "Update", t, cx)
-                } else {
-                    tool(Act::About, "info", "About Brook", t, cx)
-                },
-            )
+            .child(match self.session.read(cx).update {
+                Update::Ready(_) => blue(Act::Updates, "Update", t, cx),
+                Update::CheckFailed(_) | Update::Error(_) => {
+                    button(Act::Updates, "View update error", t, cx)
+                        .px_2()
+                        .text_color(rgb(t.danger))
+                        .child("Updates")
+                        .tooltip(|_, cx| cx.new(|_| Tip("View update error".into())).into())
+                }
+                Update::RestartRequired => text_button(Act::Updates, "Updated", t, cx),
+                _ => tool(Act::About, "info", "About Brook", t, cx),
+            })
             .child(tool(Act::Add, "plus", "New download", t, cx))
             .child(tool(Act::AppMenu, "ellipsis", "Brook menu", t, cx));
         let mut base = div().size_full().flex().flex_col().child(header);
@@ -1045,7 +1050,7 @@ impl DownloadsView {
                 body = body.child(format!("Installed version {}", env!("CARGO_PKG_VERSION")));
                 if let Update::Ready(package) = &self.session.read(cx).update {
                     body = body.child(format!(
-                        "Brook {} is ready to install. Open Brook again after it quits.",
+                        "Brook {} is ready. The app will restart after installation.",
                         package.version
                     ));
                     let busy = self.state.busy();
@@ -1060,35 +1065,48 @@ impl DownloadsView {
                                 if busy {
                                     "Pause all and update"
                                 } else {
-                                    "Update and quit"
+                                    "Update and restart"
                                 },
                                 t,
                                 cx,
                             ));
                     }
                 } else {
-                    match &self.session.read(cx).update {
+                    let update = &self.session.read(cx).update;
+                    match update {
                         Update::Idle => {}
                         Update::Checking => body = body.child("Checking and downloading updates…"),
                         Update::Current => body = body.child("Brook is up to date."),
-                        Update::Error(message) => {
-                            body = body.child(wrappable(message)).child(
-                                div().flex().child(text_button(
-                                    Act::Releases,
-                                    "Open releases",
-                                    t,
-                                    cx,
-                                )),
+                        Update::CheckFailed(error) => body = body.child(error.message()),
+                        Update::Error(message) => body = body.child(wrappable(message)),
+                        Update::Installing => body = body.child("Installing update…"),
+                        Update::RestartRequired => {
+                            body = body.child(
+                                "Update installed. If Brook doesn't restart, quit and reopen it.",
                             );
                         }
-                        Update::Installing => body = body.child("Installing update…"),
                         Update::Ready(_) => unreachable!(),
+                    }
+                    if matches!(update, Update::CheckFailed(_) | Update::Error(_)) {
+                        body = body.child(div().flex().child(text_button(
+                            Act::Releases,
+                            "Open releases",
+                            t,
+                            cx,
+                        )));
                     }
                     if !exiting {
                         actions = actions.child(text_button(Act::Dismiss, "Close", t, cx));
-                        if !matches!(self.session.read(cx).update, Update::Checking) {
-                            actions =
-                                actions.child(blue(Act::CheckUpdates, "Check for Updates", t, cx));
+                        let button = match update {
+                            Update::Checking => None,
+                            Update::CheckFailed(_) => Some((Act::CheckUpdates, "Retry")),
+                            Update::RestartRequired => {
+                                Some((Act::Dispatch(tray::Event::Quit), "Quit Brook"))
+                            }
+                            _ => Some((Act::CheckUpdates, "Check for Updates")),
+                        };
+                        if let Some((action, label)) = button {
+                            actions = actions.child(blue(action, label, t, cx));
                         }
                     }
                 }
