@@ -118,6 +118,9 @@ pub(crate) fn start(engine: DownloadManager, cx: &mut App) {
     cx.update_global::<Shell, _>(|shell, cx| {
         if shell.tray.is_some() {
             shell.update_tray(cx);
+            if std::env::args_os().skip(1).any(|arg| arg == AFTER_UPDATE) {
+                shell.show(Surface::Main, None, cx);
+            }
         } else {
             shell.fallback(cx);
         }

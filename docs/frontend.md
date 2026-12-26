@@ -69,6 +69,8 @@ Before deciding whether to quit, the session locks new actions and calls `flush_
 
 The same automatic update setting controls Brook and installed media tools. The session installs and updates the tools in the background. The update dialog can also check the installed tools on demand.
 
+After an unsuccessful Brook update check, the dialog displays the reason, **Retry** and **Open releases**. A successful installation restarts Brook and opens the queue in its regular window, including when a tray is available. If installation fails, the session stays open and shows the error.
+
 ## Interface review and regression checks
 
 Use [WCAG 2.2](https://www.w3.org/TR/WCAG22/) as a reference for contrast, keyboard focus and control size. Check both appearances, a narrow window and a long file name.
@@ -82,6 +84,8 @@ Use [WCAG 2.2](https://www.w3.org/TR/WCAG22/) as a reference for contrast, keybo
 | Details and confirmation | Read long paths at the minimum width. Check the status appears once and destructive buttons have legible white labels in both themes. |
 | Settings and About | Reopen both windows twice. Cancel folder selection, then save a valid change and restart. Check that the same preferences appear and the version matches the installed build. |
 | Updates and quit | Check the automatic update setting across windows. Cancel a quit prompt and verify the active queue and open draft remain available. |
+
+Test a failed update check with a disposable profile. Confirm the dialog reports the reason, waits for **Retry** and checks again when you click it. Test installation between two packaged builds with the same temporary profile and a separate download directory. Choose **Later** first and confirm Brook stays open. With an active resumable download, choose **Pause all and update**. Confirm that the old process has exited, one queue window opens even when the tray is available, **About Brook** shows the new version and the saved progress is available. With a separate copy in an unwritable installation directory, confirm an installation error leaves Brook open.
 
 ## Extending the frontend
 

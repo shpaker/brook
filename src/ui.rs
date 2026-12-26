@@ -48,6 +48,8 @@ use update::State as Update;
 
 use crate::desktop;
 
+const AFTER_UPDATE: &str = "--after-update";
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Act {
     Add,

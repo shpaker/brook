@@ -101,6 +101,14 @@ pub(super) enum Exit {
     Install,
 }
 
+fn can_check(update: &Update, manual: bool) -> bool {
+    match update {
+        Update::Idle | Update::Current => true,
+        Update::CheckFailed(_) | Update::Error(_) => manual,
+        Update::Ready(_) | Update::Checking | Update::Installing | Update::RestartRequired => false,
+    }
+}
+
 /// Lives for the application lifetime, even when GPUI has no windows.
 pub(super) struct Session {
     engine: Option<DownloadManager>,
@@ -143,7 +151,7 @@ impl Session {
                         if this.state.busy() || this.media_analysis.is_some() || !this.automatic {
                             return 60;
                         }
-                        this.check_updates(cx);
+                        this.check_updates(false, cx);
                         24 * 60 * 60
                     }) else {
                         break;
@@ -617,7 +625,7 @@ impl Session {
         }
         self.prompt = Some(Sheet::Updates);
         if check {
-            self.check_updates(cx);
+            self.check_updates(true, cx);
         }
         cx.notify();
     }
@@ -630,15 +638,12 @@ impl Session {
         Ok(())
     }
 
-    fn check_updates(&mut self, cx: &mut Context<Self>) {
+    fn check_updates(&mut self, manual: bool, cx: &mut Context<Self>) {
         if self.locked() {
             return;
         }
         self.check_media_updates(cx);
-        if matches!(
-            self.update,
-            Update::Ready(_) | Update::Installing | Update::Checking
-        ) {
+        if !can_check(&self.update, manual) {
             return;
         }
         self.update = Update::Checking;
@@ -650,9 +655,7 @@ impl Session {
                 this.update = match result {
                     Ok(Some(pkg)) => Update::Ready(pkg),
                     Ok(None) => Update::Current,
-                    Err(_) => Update::Error(
-                        "Could not retrieve a verified update. Try again later.".into(),
-                    ),
+                    Err(error) => Update::CheckFailed(error),
                 };
                 cx.notify()
             });
@@ -691,17 +694,25 @@ impl Session {
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
-                if let Err(error) = result {
-                    this.exit = None;
-                    shell::dispatch(tray::Event::Show, cx);
-                    this.update = Update::Error(match error.downcast_ref::<update::Restore>() {
-                        Some(backup) => backup.to_string(),
-                        None => "Could not install Brook. Check folder permissions or download the release manually.".into(),
-                    });
-                    cx.notify()
-                } else {
-                    cx.quit()
+                this.exit = None;
+                match result {
+                    Ok(target) => {
+                        // GPUI only logs a failed restart request. Leave the old
+                        // process usable if the platform cannot start its helper.
+                        this.update = Update::RestartRequired;
+                        cx.set_restart_path(target);
+                        cx.set_restart_arguments(vec![AFTER_UPDATE.into()]);
+                        cx.restart();
+                    }
+                    Err(error) => {
+                        this.update = Update::Error(match error.downcast_ref::<update::Restore>() {
+                            Some(backup) => backup.to_string(),
+                            None => "Could not install Brook. Check folder permissions or download the release manually.".into(),
+                        });
+                        shell::dispatch(tray::Event::Show, cx);
+                    }
                 }
+                cx.notify();
             });
         })
         .detach();
@@ -710,12 +721,32 @@ impl Session {
 
 #[cfg(test)]
 mod tests {
+    use super::update::CheckError;
     use super::{
         Act,
         Draft,
         Stage,
+        Update,
         Uuid,
+        can_check,
     };
+
+    #[test]
+    fn only_a_manual_check_retries_a_failed_update() {
+        let failed = Update::CheckFailed(CheckError::Network);
+        assert!(can_check(&Update::Idle, false));
+        assert!(can_check(&Update::Current, false));
+        assert!(!can_check(&failed, false));
+        assert!(can_check(&failed, true));
+        for state in [
+            Update::Checking,
+            Update::Installing,
+            Update::RestartRequired,
+        ] {
+            assert!(!can_check(&state, false));
+            assert!(!can_check(&state, true));
+        }
+    }
 
     #[test]
     fn only_a_paste_starts_analysis_for_a_known_link() {

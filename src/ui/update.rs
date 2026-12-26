@@ -49,7 +49,36 @@ pub(super) enum State {
     Current,
     Ready(Package),
     Installing,
+    RestartRequired,
+    CheckFailed(CheckError),
     Error(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CheckError {
+    Setup,
+    Unsupported,
+    Network,
+    Response,
+    Verification,
+    Cache,
+}
+
+impl CheckError {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::Setup => "Could not start the update check. Try restarting Brook.",
+            Self::Unsupported => "This build of Brook does not support in-app updates.",
+            Self::Network => {
+                "Could not download the update from GitHub. Check your connection and retry."
+            }
+            Self::Response => "GitHub returned an unexpected update response. Try again later.",
+            Self::Verification => "Brook could not verify the downloaded update. Try again later.",
+            Self::Cache => {
+                "Could not save the update. Check free disk space and permissions for Brook's data folder."
+            }
+        }
+    }
 }
 
 pub(super) struct Package {
@@ -141,20 +170,28 @@ fn trusted(url: &Url) -> bool {
         )
 }
 
-async fn get(client: &Client, url: &str, limit: u64) -> Result<Vec<u8>> {
-    let url = Url::parse(url)?;
-    ensure!(trusted(&url), "Invalid release host");
-    let mut res = client.get(url).send().await.map_err(|e| e.without_url())?;
-    ensure!(
-        res.status() == reqwest::StatusCode::OK && res.content_length().is_none_or(|n| n <= limit),
-        "Invalid update response"
-    );
+async fn get(client: &Client, url: &str, limit: u64) -> Result<Vec<u8>, CheckError> {
+    let url = Url::parse(url).map_err(|_| CheckError::Response)?;
+    if !trusted(&url) {
+        return Err(CheckError::Response);
+    }
+    let res = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|_| CheckError::Network)?;
+    read_response(res, limit).await
+}
+
+async fn read_response(mut res: reqwest::Response, limit: u64) -> Result<Vec<u8>, CheckError> {
+    if res.status() != reqwest::StatusCode::OK || res.content_length().is_some_and(|n| n > limit) {
+        return Err(CheckError::Response);
+    }
     let mut body = Vec::new();
-    while let Some(chunk) = res.chunk().await.map_err(|e| e.without_url())? {
-        ensure!(
-            body.len() as u64 + chunk.len() as u64 <= limit,
-            "Update too large"
-        );
+    while let Some(chunk) = res.chunk().await.map_err(|_| CheckError::Network)? {
+        if body.len() as u64 + chunk.len() as u64 > limit {
+            return Err(CheckError::Response);
+        }
         body.extend_from_slice(&chunk);
     }
     Ok(body)
@@ -199,16 +236,29 @@ fn verify(bytes: &[u8], digest: &str) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn check() -> Result<Option<Package>> {
+fn cache_update(dir: &Path, bytes: &[u8]) -> Result<File, CheckError> {
+    // Keep only an anonymous file descriptor. Even a cache directory replacement
+    // cannot change the path used by the installer, and quitting clears it.
+    let cache_error = |_| CheckError::Cache;
+    fs::create_dir_all(dir).map_err(cache_error)?;
+    let mut cache = tempfile::tempfile_in(dir).map_err(cache_error)?;
+    cache.write_all(bytes).map_err(cache_error)?;
+    cache.sync_all().map_err(cache_error)?;
+    Ok(cache)
+}
+
+pub(super) fn check() -> Result<Option<Package>, CheckError> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
-        .build()?
+        .build()
+        .map_err(|_| CheckError::Setup)?
         .block_on(async {
             let client = Client::builder()
                 .https_only(true)
                 .user_agent(concat!("Brook/", env!("CARGO_PKG_VERSION")))
                 .timeout(Duration::from_secs(180))
                 .connect_timeout(Duration::from_secs(12))
+                .retry(reqwest::retry::never())
                 .redirect(redirect::Policy::custom(|attempt| {
                     if attempt.previous().len() < 5 && trusted(attempt.url()) {
                         attempt.follow()
@@ -216,10 +266,12 @@ pub(super) fn check() -> Result<Option<Package>> {
                         attempt.stop()
                     }
                 }))
-                .build()?;
-            let platform = platform()?;
-            let release: Release = serde_json::from_slice(&get(&client, LATEST, 1 << 20).await?)?;
-            let Some(version) = release.newer(CURRENT)? else {
+                .build()
+                .map_err(|_| CheckError::Setup)?;
+            let platform = platform().map_err(|_| CheckError::Unsupported)?;
+            let release: Release = serde_json::from_slice(&get(&client, LATEST, 1 << 20).await?)
+                .map_err(|_| CheckError::Response)?;
+            let Some(version) = release.newer(CURRENT).map_err(|_| CheckError::Response)? else {
                 return Ok(None);
             };
             let base = format!("https://github.com/shpaker/brook/releases/download/v{version}");
@@ -227,20 +279,16 @@ pub(super) fn check() -> Result<Option<Package>> {
             let manifest = get(&client, &format!("{base}/SHA256SUMS"), 4096).await?;
             let signature = get(&client, &format!("{base}/SHA256SUMS.sig"), 64).await?;
             let digest = signed_digest(
-                &VerifyingKey::from_public_key_pem(KEY)?,
+                &VerifyingKey::from_public_key_pem(KEY).map_err(|_| CheckError::Verification)?,
                 &manifest,
                 &signature,
                 &name,
-            )?;
+            )
+            .map_err(|_| CheckError::Verification)?;
             let bytes = get(&client, &format!("{base}/{name}"), MAX_ARCHIVE).await?;
-            verify(&bytes, &digest)?;
-            // Keep only an anonymous file descriptor. Even a cache directory replacement
-            // cannot change the path used by the installer, and quitting clears it.
-            let dir = profile()?.join("updates");
-            fs::create_dir_all(&dir)?;
-            let mut cache = tempfile::tempfile_in(dir)?;
-            cache.write_all(&bytes)?;
-            cache.sync_all()?;
+            verify(&bytes, &digest).map_err(|_| CheckError::Verification)?;
+            let dir = profile().map_err(|_| CheckError::Cache)?.join("updates");
+            let cache = cache_update(&dir, &bytes)?;
             Ok(Some(Package {
                 version,
                 cache,
@@ -270,7 +318,7 @@ impl std::fmt::Display for Restore {
 }
 impl std::error::Error for Restore {}
 
-pub(super) fn install(mut package: Package, expected: Option<file_id::FileId>) -> Result<()> {
+pub(super) fn install(mut package: Package, expected: Option<file_id::FileId>) -> Result<PathBuf> {
     let mut bytes = Vec::new();
     package.cache.rewind()?;
     package
@@ -313,10 +361,10 @@ pub(super) fn install(mut package: Package, expected: Option<file_id::FileId>) -
             }
             return Err(e);
         }
-        Ok(())
     }
     #[cfg(not(windows))]
-    replace(&next, target)
+    replace(&next, target)?;
+    Ok(target.to_path_buf())
 }
 
 #[cfg(target_os = "macos")]
@@ -562,8 +610,62 @@ mod tests {
         Signer,
         SigningKey,
     };
+    use wiremock::matchers::path;
+    use wiremock::{
+        Mock,
+        MockServer,
+        ResponseTemplate,
+    };
 
     use super::*;
+
+    #[tokio::test]
+    async fn rejects_invalid_update_responses() {
+        let server = MockServer::start().await;
+        let client = Client::builder().no_proxy().build().unwrap();
+        for (route, template, expected) in [
+            (
+                "/missing",
+                ResponseTemplate::new(404),
+                Err(CheckError::Response),
+            ),
+            (
+                "/oversized",
+                ResponseTemplate::new(200).set_body_bytes(b"large"),
+                Err(CheckError::Response),
+            ),
+            (
+                "/valid",
+                ResponseTemplate::new(200).set_body_bytes(b"data"),
+                Ok(b"data".to_vec()),
+            ),
+        ] {
+            Mock::given(path(route))
+                .respond_with(template)
+                .mount(&server)
+                .await;
+            let response = client
+                .get(format!("{}{route}", server.uri()))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(read_response(response, 4).await, expected);
+        }
+    }
+
+    #[test]
+    fn reports_an_unavailable_update_cache() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let dir = root.path().join("updates");
+        fs::write(&dir, b"keep")?;
+        assert!(matches!(
+            cache_update(&dir, b"data"),
+            Err(CheckError::Cache)
+        ));
+        assert_eq!(fs::read(dir)?, b"keep");
+        Ok(())
+    }
+
     #[test]
     fn only_newer_stable_tags() {
         for (tag, expected) in [
