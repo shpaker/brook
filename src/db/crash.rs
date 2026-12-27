@@ -289,7 +289,8 @@ async fn unknown_lengths_publish_only_received_bytes() {
                 set_default: false,
             })
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(8), async {
+        // The Windows runner can take more than eight seconds to publish a file under load.
+        tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 manager.updates.changed().await.unwrap();
                 if let Some(item) = manager.updates.borrow().downloads.iter().next()
@@ -302,7 +303,13 @@ async fn unknown_lengths_publish_only_received_bytes() {
             }
         })
         .await
-        .unwrap();
+        .unwrap_or_else(|_| {
+            panic!(
+                "Timed out publishing {} bytes: {:?}",
+                body.len(),
+                manager.updates.borrow()
+            )
+        });
         server.join().unwrap();
     }
 }
