@@ -68,7 +68,7 @@ The watch channel can skip intermediate snapshots. For Add, AddMedia and SetFold
 
 The session calls `DownloadManager::subscribe_outcomes` once at startup. This stream delivers each new completed, failed or interrupted attempt, including media downloads and explicit retries. It never replays recovered history. Successful publication includes the database commit. Waiting, automatic fallback, pause and cancellation do not produce notifications.
 
-The shell checks whether the queue or Library has focus. With neither active and notifications enabled, the session posts the result and file name through GPUI. Each attempt has a distinct tag containing the download ID. A click flushes pending manager commands before opening or reusing the Library. The Library clears only filters and queries that hide the target, then selects it and scrolls it into view. If the download has been removed, the Library opens without a selection.
+The shell checks whether the queue or Library has focus. With neither active and notifications enabled, the session posts the result and file name through GPUI. Each attempt has a distinct tag containing the download ID. A click flushes pending manager commands before opening or reusing the Library. The Library clears only filters and queries that hide the target, then selects it and scrolls it into view. If the download has been removed, a new Library opens without a selection. An existing Library keeps its selection and any open dialog.
 
 ## Quit and installation
 
@@ -88,7 +88,7 @@ Use [WCAG 2.2](https://www.w3.org/TR/WCAG22/) as a reference for contrast, keybo
 | Keyboard and accessibility | Press Space and Enter on the automatic update switch. Each press must toggle it once. Activate a missing file in the Library with a screen reader and verify that Details opens. |
 | Details and confirmation | Read long paths at the minimum width. Check the status appears once and destructive buttons have legible white labels in both themes. |
 | Settings and About | Reopen both windows twice. Cancel folder selection, then save a valid change and restart. Check that the same preferences appear and the version matches the installed build. |
-| Notifications | Start a slow local download and close every window. Click the system alert and verify the selected Library row. Repeat with a hidden result and a removed result. Check that focusing either download window or turning off **Download notifications** suppresses new alerts. Restart to verify the preference and silent history. |
+| Notifications | Start a slow local download and close every window. Click the system alert and verify the selected Library row. Repeat with a hidden result. Click an alert for a removed result while the clear history prompt is open and verify the prompt stays open. Check that focusing either download window or turning off **Download notifications** suppresses new alerts. Restart to verify the preference and silent history. |
 | Updates and quit | Check the automatic update setting across windows. Cancel a quit prompt and verify the active queue and open draft remain available. |
 
 ## Extending the frontend

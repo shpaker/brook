@@ -416,11 +416,11 @@ impl DownloadsView {
     }
 
     fn reveal_download(&mut self, id: Uuid, w: &mut Window, cx: &mut Context<Self>) {
-        self.dismiss(w, cx);
-        self.selected = None;
         let Some(d) = self.state.get(id) else { return };
         self.library.reveal_status(d.status);
-        if !library::matches_search(&self.search, &d.name, &d.domain) {
+        let matches = library::matches_search(&self.search, &d.name, &d.domain);
+        self.dismiss(w, cx);
+        if !matches {
             // Keep the search observer from resetting the new selection.
             self.search.clear();
             self.query.update(cx, |q, cx| q.set(String::new(), w, cx));
