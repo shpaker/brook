@@ -28,7 +28,24 @@ jobs:
       - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
         with:
           tool: cargo-audit@0.23.0
-      - run: cargo audit
+      - name: Audit dependencies
+        shell: python3 {0}
+        run: |
+          import datetime
+          import os
+          import tomllib
+
+          with open("Cargo.lock", "rb") as lock:
+              packages = tomllib.load(lock)["package"]
+          zbus = sorted(p["version"] for p in packages if p["name"] == "zbus")
+          today = datetime.datetime.now(datetime.timezone.utc).date()
+          args = ["cargo", "audit"]
+          # GPUI still uses zbus 5 for Linux accessibility and desktop portals.
+          if today < datetime.date(2027, 1, 27) and zbus == ["5.19.0", "6.9.0"]:
+              print("::warning::RUSTSEC-2026-0724 in zbus 5.19.0 can interrupt D-Bus on Linux. "
+                    "Exception expires 2027-01-27 UTC.", flush=True)
+              args.extend(["--ignore", "RUSTSEC-2026-0724"])
+          os.execvp("cargo", args)
 
   engine:
     if: github.event_name != 'schedule'
