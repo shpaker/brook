@@ -26,6 +26,9 @@ use wiremock::{
 };
 
 const MB: usize = 1024 * 1024;
+// Concurrent transfers can spend over ten seconds queued on Windows runners.
+const TRANSFER_TIMEOUT: Duration = Duration::from_secs(30);
+
 fn profile() -> TempDir {
     let dir = tempdir().unwrap();
     fs::write(
@@ -44,7 +47,7 @@ fn add(m: &DownloadManager, path: &Path, url: &str) {
     .unwrap();
 }
 async fn wait(m: &mut DownloadManager, condition: impl Fn(&Download) -> bool) -> Download {
-    wait_with_timeout(m, Duration::from_secs(10), condition).await
+    wait_with_timeout(m, TRANSFER_TIMEOUT, condition).await
 }
 async fn wait_with_timeout(
     m: &mut DownloadManager,
@@ -142,9 +145,9 @@ async fn outcomes_keep_every_live_attempt_without_replaying_history() {
     // Let more results accumulate than fit in the recent list before reading any.
     let failed = {
         let all_done = m.updates.wait_for(|s| s.downloads.len() == 7 && !s.busy());
-        let state = tokio::time::timeout(Duration::from_secs(10), all_done)
+        let state = tokio::time::timeout(TRANSFER_TIMEOUT, all_done)
             .await
-            .unwrap()
+            .expect("Timed out waiting for all seven download outcomes")
             .unwrap();
         let mut seen = std::collections::HashSet::new();
         for _ in 0..7 {
