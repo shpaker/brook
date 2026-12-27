@@ -91,7 +91,7 @@ openssl pkeyutl -verify -pubin -inkey update.pub -rawin -in SHA256SUMS -sigfile 
 
 ## Building
 
-Use Rust 1.100 with rustup. Install Command Line Tools on macOS, MSVC and Windows SDK on Windows or the [CI packages](.github/workflows/ci.yml) on Linux.
+Use Rust 1.101 with rustup. Install Command Line Tools on macOS, MSVC and Windows SDK on Windows or the [CI packages](.github/workflows/ci.yml) on Linux.
 
 ```sh
 cargo run --locked

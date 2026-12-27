@@ -5,10 +5,10 @@ default:
     @just --list
 
 run:
-    rustup run 1.100.0 cargo run --locked
+    rustup run 1.101.0 cargo run --locked
 
 build:
-    rustup run 1.100.0 cargo build --locked --release
+    rustup run 1.101.0 cargo build --locked --release
 
 [macos]
 app: build
@@ -18,7 +18,7 @@ app: build
     mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
     install -m 755 target/release/brook "$app/Contents/MacOS/brook"
     cp assets/{LICENSE,GPUI-LICENSE} "$app/Contents/Resources/"
-    version=$(rustup run 1.100.0 cargo pkgid --locked | sed 's/.*[@#]//')
+    version=$(rustup run 1.101.0 cargo pkgid --locked | sed 's/.*[@#]//')
     plist="$app/Contents/Info.plist"
     plutil -create xml1 "$plist"
     plutil -insert CFBundleExecutable -string brook "$plist"
@@ -34,14 +34,14 @@ app: build
     codesign --verify --strict "$app"
 
 test:
-    rustup run 1.100.0 cargo test --locked
-    rustup run 1.100.0 cargo test --locked --no-default-features
+    rustup run 1.101.0 cargo test --locked
+    rustup run 1.101.0 cargo test --locked --no-default-features
 
 fmt:
     rustup run nightly cargo fmt
 
 check:
     rustup run nightly cargo fmt --check
-    rustup run 1.100.0 cargo clippy --locked --all-targets -- -D warnings
-    rustup run 1.100.0 cargo clippy --locked --no-default-features --all-targets -- -D warnings
+    rustup run 1.101.0 cargo clippy --locked --all-targets -- -D warnings
+    rustup run 1.101.0 cargo clippy --locked --no-default-features --all-targets -- -D warnings
     just test
