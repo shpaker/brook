@@ -77,7 +77,9 @@ On HTTP 429 Brook shows **Rate limited** with a countdown. Downloads from that o
 
 ### Updates
 
-Install the first version with update support manually. Release builds check GitHub for newer stable versions and download updates in the background. Choose **Check for Updates…** from the menu to check manually or open **Settings…** to disable automatic checks. Choose **Later**, **Update and quit** or **Pause all and update**. Reopen Brook manually. Installation requires a writable application directory.
+Install the first version with update support manually. Release builds check GitHub for newer stable versions and download updates in the background. Choose **Check for Updates…** from the menu to check manually or open **Settings…** to disable automatic checks. If a background check fails, choose **Updates** in the queue to see the reason. Choose **Retry** to check again. **Open releases** opens the downloads page.
+
+Choose **Update and restart** or **Pause all and update** to install, or **Later** to postpone. After a successful installation, Brook restarts and opens the download queue. Installation requires a writable application directory. If you update from an older version that asks you to reopen Brook, open it manually after it closes.
 
 The same automatic update setting covers installed media components. You can also check them manually in **Brook updates**.
 
@@ -89,7 +91,7 @@ openssl pkeyutl -verify -pubin -inkey update.pub -rawin -in SHA256SUMS -sigfile 
 
 ## Building
 
-Use Rust 1.100 with rustup. Install Command Line Tools on macOS, MSVC and Windows SDK on Windows or the [CI packages](.github/workflows/ci.yml) on Linux.
+Use Rust 1.101 with rustup. Install Command Line Tools on macOS, MSVC and Windows SDK on Windows or the [CI packages](.github/workflows/ci.yml) on Linux.
 
 ```sh
 cargo run --locked

@@ -37,6 +37,8 @@ Each platform packages and verifies its application, including an isolated insta
 
 ## Desktop updates
 
-Release builds defer automatic checks while downloads are busy. The [updater](../src/ui/update.rs) queries stable releases over HTTPS independently of user history. It restricts redirects, checks the expected versioned archive name and verifies the signed digest before caching and again before installation. Only known payload paths are extracted into a fresh staging directory next to the installation. The app waits for PauseAll before replacing itself and quitting.
+Release builds defer automatic checks while downloads are busy. The [updater](../src/ui/update.rs) queries stable releases over HTTPS independently of user history. It restricts redirects, checks the expected versioned archive name and verifies the signed digest before caching and again before installation. On failure it reports the type of error and offers a manual retry.
+
+Only known payload paths are extracted into a fresh staging directory next to the installation. The session waits for PauseAll and saved progress before replacing the application. After successful installation, GPUI restarts Brook from the installation path once the previous process exits and releases the profile. The new process opens the queue.
 
 For planned key rotation, distribute a transition build signed with the current key that trusts the successor before switching signing keys. Clients that miss the transition may require manual installation. A lost or compromised signing key requires a separately authenticated manual recovery release.

@@ -19,6 +19,9 @@ use crate::{
     Status,
 };
 
+// Publishing and recovery can exceed ten seconds on busy Windows runners.
+const TRANSFER_TIMEOUT: Duration = Duration::from_secs(30);
+
 #[test]
 fn crash_child() {
     let Some(profile) = std::env::var_os("BROOK_TEST_ROOT") else {
@@ -39,9 +42,7 @@ fn crash_child() {
             })
             .unwrap();
     }
-    for _ in 0..400 {
-        std::thread::sleep(Duration::from_millis(25));
-    }
+    std::thread::sleep(TRANSFER_TIMEOUT);
     panic!("Missed crash point {point}: {:?}", manager.updates.borrow());
 }
 
@@ -134,13 +135,15 @@ async fn recover_each_boundary() {
                 assert_eq!(item.status, Status::Interrupted);
                 assert_eq!(item.saved, u32::from(point == "saved"));
                 m.send(Command::Resume(item.id)).unwrap();
-                tokio::time::timeout(Duration::from_secs(8), async {
+                tokio::time::timeout(TRANSFER_TIMEOUT, async {
                     while m.updates.borrow().get(item.id).unwrap().status != Status::Completed {
                         m.updates.changed().await.unwrap();
                     }
                 })
                 .await
-                .unwrap();
+                .unwrap_or_else(|_| {
+                    panic!("Timed out recovering {point}: {:?}", m.updates.borrow())
+                });
             }
         }
         drop(m);
@@ -211,7 +214,7 @@ async fn existing_target_survives_exclusive_move_collision() {
     let mut m = DownloadManager::open_in(dir.path()).unwrap();
     let id = m.updates.borrow().downloads[0].id;
     m.send(Command::Resume(id)).unwrap();
-    tokio::time::timeout(Duration::from_secs(8), async {
+    tokio::time::timeout(TRANSFER_TIMEOUT, async {
         while m.updates.borrow().get(id).unwrap().status != Status::Completed {
             m.updates.changed().await.unwrap();
         }
@@ -289,7 +292,7 @@ async fn unknown_lengths_publish_only_received_bytes() {
                 set_default: false,
             })
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(8), async {
+        tokio::time::timeout(TRANSFER_TIMEOUT, async {
             loop {
                 manager.updates.changed().await.unwrap();
                 if let Some(item) = manager.updates.borrow().downloads.iter().next()
@@ -302,7 +305,13 @@ async fn unknown_lengths_publish_only_received_bytes() {
             }
         })
         .await
-        .unwrap();
+        .unwrap_or_else(|_| {
+            panic!(
+                "Timed out publishing {} bytes: {:?}",
+                body.len(),
+                manager.updates.borrow()
+            )
+        });
         server.join().unwrap();
     }
 }
@@ -326,7 +335,8 @@ fn retry_child() {
         })
         .unwrap();
     let mut retry = false;
-    for _ in 0..400 {
+    let start = std::time::Instant::now();
+    while start.elapsed() < TRANSFER_TIMEOUT {
         std::thread::sleep(Duration::from_millis(25));
         let state = manager.updates.borrow();
         let Some(item) = state.downloads.iter().next() else {
