@@ -25,6 +25,7 @@ pub(crate) enum Event {
     Show,
     Add,
     History,
+    Reveal(brook::Uuid),
     Settings,
     About,
     Updates,

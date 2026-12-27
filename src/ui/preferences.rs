@@ -31,7 +31,7 @@ impl PreferencesWindow {
 
     pub fn options(self, cx: &mut App) -> WindowOptions {
         let (width, height) = match self {
-            Self::Settings => (510., 320.),
+            Self::Settings => (510., 380.),
             Self::About => (380., 270.),
         };
         let mut size = size(px(width), px(height));
@@ -69,6 +69,7 @@ enum FolderTask {
 #[derive(Clone, Copy, Debug)]
 enum Action {
     ChooseFolder,
+    ToggleNotifications,
     ToggleUpdates,
     CheckUpdates,
     Repository,
@@ -80,6 +81,7 @@ pub(super) struct PreferencesView {
     focus: FocusHandle,
     folder_task: FolderTask,
     folder_error: Option<String>,
+    notifications_error: Option<String>,
     updates_error: Option<String>,
 }
 
@@ -101,6 +103,7 @@ impl PreferencesView {
             focus,
             folder_task: FolderTask::Idle,
             folder_error: None,
+            notifications_error: None,
             updates_error: None,
         }
     }
@@ -111,6 +114,14 @@ impl PreferencesView {
         }
         match action {
             Action::ChooseFolder => self.choose_folder(cx),
+            Action::ToggleNotifications => {
+                self.notifications_error = self.session.update(cx, |s, cx| {
+                    s.set_notifications(!s.notifications, cx)
+                        .err()
+                        .map(|_| "Could not save notification preferences.".into())
+                });
+                cx.notify();
+            }
             Action::ToggleUpdates => {
                 self.updates_error = self.session.update(cx, |s, cx| {
                     s.set_automatic(!s.automatic, cx)
@@ -177,6 +188,7 @@ impl PreferencesView {
         let session = self.session.read(cx);
         let folder = session.state.folder.display().to_string();
         let automatic = session.automatic;
+        let notifications = session.notifications;
         let (choose_label, choose_description) = match self.folder_task {
             FolderTask::Idle => ("Choose…", "Choose default download folder"),
             FolderTask::Choosing => ("Choosing…", "Choosing a download folder"),
@@ -226,60 +238,22 @@ impl PreferencesView {
                 )
                 .child(choose_label),
             );
-        let toggle = div()
-            .flex_none()
-            .flex()
-            .items_center()
-            .w(px(36.))
-            .h(px(20.))
-            .px(px(3.))
-            .rounded_full()
-            .justify_start()
-            .border_1()
-            .border_color(rgb(theme.muted))
-            .when(automatic, |toggle| {
-                toggle
-                    .justify_end()
-                    .border_color(rgb(theme.blue))
-                    .bg(rgb(theme.blue))
-            })
-            .child(div().size(px(12.)).rounded_full().bg(rgb(if automatic {
-                0xffffff
-            } else {
-                theme.muted
-            })));
-        let update_controls = control(
-            Action::ToggleUpdates,
-            "Check for updates automatically",
-            Role::Switch,
+        let notification_control = setting_switch(
+            Action::ToggleNotifications,
+            "Download notifications",
+            "Show results when the queue and Library are out of focus.",
+            notifications,
             theme,
             cx,
-        )
-        .aria_description("Applies to Brook and installed media tools.")
-        .aria_toggled(if automatic {
-            Toggled::True
-        } else {
-            Toggled::False
-        })
-        .w_full()
-        .justify_between()
-        .gap_3()
-        .px_2()
-        .py_1()
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child("Check for updates automatically")
-                .child(
-                    div()
-                        .text_size(px(13.))
-                        .text_color(rgb(theme.muted))
-                        .child("Applies to Brook and installed media tools."),
-                ),
-        )
-        .child(toggle);
+        );
+        let update_control = setting_switch(
+            Action::ToggleUpdates,
+            "Check for updates automatically",
+            "Applies to Brook and installed media tools.",
+            automatic,
+            theme,
+            cx,
+        );
         div()
             .flex()
             .flex_col()
@@ -289,11 +263,15 @@ impl PreferencesView {
                     .child(folder_controls)
                     .when_some(self.folder_error.as_ref(), |v, error| {
                         v.child(error_message("folder-error", error, theme))
+                    })
+                    .child(notification_control)
+                    .when_some(self.notifications_error.as_ref(), |v, error| {
+                        v.child(error_message("notifications-error", error, theme))
                     }),
             )
             .child(
                 section("Updates", theme)
-                    .child(update_controls)
+                    .child(update_control)
                     .child(
                         div().px_2().flex().child(
                             outlined(
@@ -410,6 +388,65 @@ fn control(
         .focus_visible(|v| v.border_color(rgb(theme.accent)))
         .hover(move |v| v.bg(rgb(theme.hover)))
         .on_click(cx.listener(move |view, _, _, cx| view.act(action, cx)))
+}
+
+fn setting_switch(
+    action: Action,
+    label: &'static str,
+    description: &'static str,
+    enabled: bool,
+    theme: Theme,
+    cx: &Context<PreferencesView>,
+) -> Stateful<Div> {
+    let toggle = div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .w(px(36.))
+        .h(px(20.))
+        .px(px(3.))
+        .rounded_full()
+        .justify_start()
+        .border_1()
+        .border_color(rgb(theme.muted))
+        .when(enabled, |toggle| {
+            toggle
+                .justify_end()
+                .border_color(rgb(theme.blue))
+                .bg(rgb(theme.blue))
+        })
+        .child(div().size(px(12.)).rounded_full().bg(rgb(if enabled {
+            0xffffff
+        } else {
+            theme.muted
+        })));
+    control(action, label, Role::Switch, theme, cx)
+        .aria_description(description)
+        .aria_toggled(if enabled {
+            Toggled::True
+        } else {
+            Toggled::False
+        })
+        .w_full()
+        .justify_between()
+        .gap_3()
+        .px_2()
+        .py_1()
+        .child(
+            div()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(label)
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .text_color(rgb(theme.muted))
+                        .child(description),
+                ),
+        )
+        .child(toggle)
 }
 
 fn outlined(control: Stateful<Div>, theme: Theme) -> Stateful<Div> {

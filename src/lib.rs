@@ -17,6 +17,7 @@ pub use http::parse_url;
 pub use manager::{
     Command,
     DownloadManager,
+    DownloadOutcome,
     Downloads,
     Snapshot,
 };

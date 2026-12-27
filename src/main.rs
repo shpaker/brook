@@ -31,6 +31,7 @@ fn main() {
     let app = app.with_windowing(WindowingRequest::Headless);
     app.on_reopen(ui::reopen);
     app.with_quit_mode(QuitMode::Explicit).run(|cx| {
+        cx.set_app_identity("org.shpaker.brook", "Brook");
         ui::bind(cx);
 
         cx.bind_keys([

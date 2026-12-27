@@ -2,10 +2,12 @@ mod input;
 mod library;
 mod media_form;
 mod media_tools;
+mod notifications;
 mod preferences;
 mod presentation;
 mod render;
 mod session;
+mod settings;
 mod shell;
 mod tray;
 mod update;
@@ -412,9 +414,21 @@ impl DownloadsView {
 
     fn matches(&self, d: &Download) -> bool {
         self.library.filter.includes(d.status)
-            && (self.search.is_empty()
-                || d.name.to_lowercase().contains(&self.search)
-                || d.domain.to_lowercase().contains(&self.search))
+            && library::matches_search(&self.search, &d.name, &d.domain)
+    }
+
+    fn reveal_download(&mut self, id: Uuid, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(d) = self.state.get(id) else { return };
+        self.library.reveal_status(d.status);
+        let matches = library::matches_search(&self.search, &d.name, &d.domain);
+        self.dismiss(w, cx);
+        if !matches {
+            // Keep the search observer from resetting the new selection.
+            self.search.clear();
+            self.query.update(cx, |q, cx| q.set(String::new(), w, cx));
+        }
+        self.selected = Some(id);
+        self.scroll(id);
     }
 
     fn rows(&self) -> Vec<&Download> {
