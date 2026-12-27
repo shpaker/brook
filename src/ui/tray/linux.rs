@@ -19,7 +19,6 @@ use ksni::menu::StandardItem;
 use ksni::{
     Icon,
     MenuItem,
-    OfflineReason,
     ToolTip,
 };
 use tokio::sync::mpsc::UnboundedSender;
@@ -147,7 +146,7 @@ impl ksni::Tray for StatusItem {
         "Brook".into()
     }
 
-    fn activate(&mut self, x: i32, y: i32) {
+    fn activate(&mut self, x: i32, y: i32, _: Option<String>) {
         let _ = self.tx.send(Event::Toggle(activation_anchor(x, y)));
     }
 
@@ -181,7 +180,7 @@ impl ksni::Tray for StatusItem {
             menu.push(
                 StandardItem {
                     label: title.into(),
-                    activate: Box::new(move |tray: &mut Self| {
+                    activate: Box::new(move |tray: &mut Self, _| {
                         let _ = tray.tx.send(event);
                     }),
                     ..StandardItem::default()
@@ -192,7 +191,7 @@ impl ksni::Tray for StatusItem {
         menu
     }
 
-    fn watcher_offline(&self, _: OfflineReason) -> bool {
+    fn tray_unavailable(&self, _: ksni::Error) -> bool {
         let _ = self.tx.send(Event::Unavailable);
         false
     }
