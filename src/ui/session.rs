@@ -13,6 +13,7 @@ use media_form::{
     Stage,
 };
 use presentation::Summary;
+use settings::Preference;
 
 use super::*;
 
@@ -109,6 +110,7 @@ pub(super) struct Session {
     pub draft: Option<Draft>,
     pub update: Update,
     pub automatic: bool,
+    pub notifications: bool,
     pub media_installed: bool,
     pub media_task: Option<MediaTask>,
     pub media_update_error: bool,
@@ -121,6 +123,35 @@ pub(super) struct Session {
 
 impl Session {
     pub fn new(engine: DownloadManager, cx: &mut Context<Self>) -> Self {
+        if let Ok(mut outcomes) = engine.subscribe_outcomes() {
+            cx.spawn(async move |this, cx| {
+                #[cfg(target_os = "windows")]
+                let mut recent = std::collections::VecDeque::new();
+                while let Some(outcome) = outcomes.recv().await {
+                    let Ok(enabled) = this.read_with(cx, |s, _| {
+                        s.notifications && s.exit.is_none() && s.engine.is_some()
+                    }) else {
+                        break;
+                    };
+                    cx.update(|cx| {
+                        if let Some(alert) = notifications::notification(
+                            outcome,
+                            enabled,
+                            shell::downloads_active(cx),
+                        ) {
+                            #[cfg(target_os = "windows")]
+                            if let Some(expired) =
+                                notifications::track_toast(&mut recent, &alert.tag)
+                            {
+                                cx.dismiss_system_notification(&expired).detach();
+                            }
+                            cx.show_system_notification(alert);
+                        }
+                    });
+                }
+            })
+            .detach();
+        }
         let mut updates = engine.updates.clone();
         let state = updates.borrow_and_update().clone();
         cx.spawn(async move |this, cx| {
@@ -185,7 +216,8 @@ impl Session {
             state,
             draft: None,
             update: Update::Idle,
-            automatic: update::automatic(),
+            automatic: Preference::AutomaticUpdates.enabled(),
+            notifications: Preference::DownloadNotifications.enabled(),
             media_installed: false,
             media_task: Some(MediaTask::Checking),
             media_update_error: false,
@@ -205,6 +237,30 @@ impl Session {
 
     pub fn send(&self, command: Command) -> anyhow::Result<()> {
         self.engine().send(command)
+    }
+
+    pub fn notification_clicked(&self, id: Uuid, cx: &mut Context<Self>) {
+        let Some(engine) = self.engine.as_ref() else {
+            return;
+        };
+        // The outcome can beat the next snapshot, and a removal can be queued
+        // between the notification and the click.
+        let pending = engine.flush_commands();
+        cx.spawn(async move |this, cx| {
+            if let Ok(reply) = pending {
+                let _ = reply.await;
+            }
+            let _ = this.update(cx, |s, cx| {
+                if let Some(engine) = &s.engine
+                    && s.exit.is_none()
+                {
+                    let state = engine.updates.borrow().clone();
+                    s.refresh(state, cx);
+                    shell::dispatch(tray::Event::Reveal(id), cx);
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn submit_form(
@@ -624,8 +680,20 @@ impl Session {
 
     pub fn set_automatic(&mut self, enabled: bool, cx: &mut Context<Self>) -> anyhow::Result<()> {
         anyhow::ensure!(!self.locked(), "Brook is saving progress");
-        update::set_automatic(enabled)?;
+        Preference::AutomaticUpdates.set_enabled(enabled)?;
         self.automatic = enabled;
+        cx.notify();
+        Ok(())
+    }
+
+    pub fn set_notifications(
+        &mut self,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.locked(), "Brook is saving progress");
+        Preference::DownloadNotifications.set_enabled(enabled)?;
+        self.notifications = enabled;
         cx.notify();
         Ok(())
     }

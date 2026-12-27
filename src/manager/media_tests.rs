@@ -126,6 +126,7 @@ async fn media_pause_all_and_resume_after_reopening() {
         fs::write(&original, b"keep").unwrap();
         let (url, server) = fixture(response);
         let mut m = DownloadManager::open_in(profile.path()).unwrap();
+        let outcomes = m.subscribe_outcomes().unwrap();
         let id = add(&m, folder.path(), &url, Selection::test_video()).await;
         wait(&mut m, id, |d| d.bytes > 0).await;
         assert_eq!(
@@ -161,8 +162,10 @@ async fn media_pause_all_and_resume_after_reopening() {
             m.updates.borrow().get(second).unwrap().status,
             Status::Paused
         );
+        assert!(outcomes.is_empty());
         drop(m);
         let mut m = DownloadManager::open_in(profile.path()).unwrap();
+        let mut outcomes = m.subscribe_outcomes().unwrap();
         let restored = m.updates.borrow().get(id).unwrap().clone();
         assert_eq!(restored.url, url);
         assert_eq!(restored.media, Some(Selection::test_video()));
@@ -175,9 +178,14 @@ async fn media_pause_all_and_resume_after_reopening() {
         })
         .await;
         assert_ne!(done.status, Status::Failed, "{done:?}");
+        let outcome = outcomes.try_recv().unwrap();
+        assert_eq!(outcome.id, id);
+        assert_eq!(outcome.status, done.status);
+        assert_eq!(outcome.name, done.name);
         assert_eq!(server.join().unwrap() as u64, saved);
         assert_eq!(fs::read(&original).unwrap(), b"keep");
         if response != Resume::Accepted {
+            assert_eq!(done.status, Status::Interrupted);
             assert!(done.needs_restart);
             assert_eq!(done.bytes, saved);
             assert!(!done.path().exists());
@@ -196,6 +204,7 @@ async fn media_pause_all_and_resume_after_reopening() {
             assert_eq!(fs::read(done.path()).unwrap(), vec![7; 4 << 20]);
             assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 2);
         }
+        assert!(outcomes.is_empty());
     }
 }
 

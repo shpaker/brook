@@ -28,6 +28,10 @@ enum Slot<V: 'static> {
 }
 
 impl<V: Render + 'static> Slot<V> {
+    fn active(&self, cx: &mut App) -> bool {
+        matches!(self, Self::Open(handle) if handle.is_active(cx) == Some(true))
+    }
+
     fn closed(&mut self, id: WindowId) {
         if matches!(self, Self::Open(handle) if handle.window_id() == id) {
             *self = Self::Closed;
@@ -49,12 +53,17 @@ struct Shell {
     session: Entity<Session>,
     queue: Slot<DownloadsView>,
     history: Slot<DownloadsView>,
+    pending_reveal: Option<Uuid>,
     settings: Slot<PreferencesView>,
     about: Slot<PreferencesView>,
     tray: Option<Tray>,
     last_status: Option<(Instant, tray::Status)>,
 }
 impl Global for Shell {}
+
+pub(super) fn downloads_active(cx: &mut App) -> bool {
+    cx.update_global::<Shell, _>(|shell, cx| shell.queue.active(cx) || shell.history.active(cx))
+}
 
 // Only active transfers guarantee another progress tick. An idle update may
 // be the final one, even if its icon did not change.
@@ -83,9 +92,18 @@ pub(crate) fn start(engine: DownloadManager, cx: &mut App) {
         tray,
         queue: Slot::Closed,
         history: Slot::Closed,
+        pending_reveal: None,
         settings: Slot::Closed,
         about: Slot::Closed,
         last_status: None,
+    });
+    cx.on_system_notification_response(|response, cx| {
+        if response.action_id.is_none()
+            && let Some(id) = notifications::target(&response.tag)
+        {
+            let session = cx.global::<Shell>().session.clone();
+            session.update(cx, |s, cx| s.notification_clicked(id, cx));
+        }
     });
     cx.on_action(|_: &crate::NewDownload, cx| dispatch(Event::Add, cx))
         .on_action(|_: &crate::Search, cx| dispatch(Event::History, cx))
@@ -176,7 +194,10 @@ impl Shell {
                 }
                 anchor = at;
             }
-            Event::History => {
+            Event::History | Event::Reveal(_) => {
+                if let Event::Reveal(id) = event {
+                    self.pending_reveal = Some(id);
+                }
                 self.show(Surface::History, None, cx);
                 return;
             }
@@ -205,6 +226,14 @@ impl Shell {
         }
     }
 
+    fn reveal_pending(&mut self, cx: &mut App) {
+        if let Some(id) = self.pending_reveal.take()
+            && let Slot::Open(handle) = self.history
+        {
+            let _ = handle.update(cx, |view, w, cx| view.reveal_download(id, w, cx));
+        }
+    }
+
     fn show(&mut self, surface: Surface, anchor: Option<Anchor>, cx: &mut App) {
         match self.slot(surface) {
             Slot::Opening => return,
@@ -217,6 +246,9 @@ impl Shell {
                     })
                     .is_ok() =>
             {
+                if surface == Surface::History {
+                    self.reveal_pending(cx);
+                }
                 return;
             }
             _ => {}
@@ -250,6 +282,9 @@ impl Shell {
                         if surface == Surface::Panel && shell.tray.is_none() {
                             shell.fallback(cx);
                         }
+                        if surface == Surface::History {
+                            shell.reveal_pending(cx);
+                        }
                     }
                     Err(error) => {
                         eprintln!("Could not open Brook window: {error:#}");
@@ -258,6 +293,8 @@ impl Shell {
                             shell.fallback(cx);
                         } else if surface == Surface::Main {
                             cx.quit();
+                        } else {
+                            shell.pending_reveal = None;
                         }
                     }
                 }
