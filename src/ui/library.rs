@@ -16,6 +16,13 @@ pub(super) enum Filter {
     Canceled,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Section {
+    #[default]
+    Files,
+    Podcasts,
+}
+
 impl Filter {
     pub fn includes(self, status: Status) -> bool {
         match self {
@@ -29,13 +36,28 @@ impl Filter {
     }
 }
 
-#[derive(Default)]
 pub(super) struct Library {
+    pub section: Section,
+    pub inspector: bool,
     pub filter: Filter,
     pub back: Vec<Filter>,
     pub forward: Vec<Filter>,
     pub list: UniformListScrollHandle,
     pub pending_clear: Vec<Uuid>,
+}
+
+impl Default for Library {
+    fn default() -> Self {
+        Self {
+            section: Section::Files,
+            inspector: true,
+            filter: Filter::default(),
+            back: Vec::new(),
+            forward: Vec::new(),
+            list: UniformListScrollHandle::default(),
+            pending_clear: Vec::new(),
+        }
+    }
 }
 
 pub(super) fn matches_search(search: &str, name: &str, domain: &str) -> bool {

@@ -25,6 +25,7 @@ impl Downloads {
         let index = rows.iter().enumerate().map(|(i, d)| (d.id, i)).collect();
         let (queue, mut recent): (Vec<_>, Vec<_>) =
             (0..rows.len()).partition(|&i| rows[i].status.queued());
+        recent.retain(|&i| rows[i].podcast.is_none());
         recent.sort_by_key(|&i| std::cmp::Reverse(rows[i].finished));
         recent.truncate(5);
         Self {
@@ -75,7 +76,7 @@ impl Downloads {
     pub(super) fn recent(&self) -> Vec<&Download> {
         self.base.recent.iter().map(|&i| &self[i]).collect()
     }
-    pub(super) fn position(&self, id: Uuid) -> Option<usize> {
+    pub(crate) fn position(&self, id: Uuid) -> Option<usize> {
         self.base.index.get(&id).copied()
     }
 }

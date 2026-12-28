@@ -1,4 +1,5 @@
 mod library;
+mod podcasts;
 
 use session::MediaTask;
 
@@ -483,9 +484,9 @@ impl DownloadsView {
             row.child(tool(Act::Menu(id), "ellipsis", "More actions", t, cx))
         }
     }
-    fn content(&self, t: Theme, cx: &mut Context<Self>) -> Div {
+    fn content(&self, w: &Window, t: Theme, cx: &mut Context<Self>) -> Div {
         if self.history() {
-            return self.library(t, cx);
+            return self.library(w, t, cx);
         }
         let header = div()
             .id("header")
@@ -594,11 +595,11 @@ impl DownloadsView {
                 .border_color(rgb(t.line))
                 .bg(rgb(t.face))
                 .child(
-                    button(Act::History, "Show all downloads", t, cx)
+                    button(Act::History, "Open Library", t, cx)
                         .w_full()
                         .h(px(42.))
                         .text_color(rgb(t.accent))
-                        .child("Show all downloads"),
+                        .child("Open Library"),
                 ),
         )
     }
@@ -638,7 +639,7 @@ impl DownloadsView {
                 w,
                 t,
             )
-            .when(self.history(), |m| m.left(px(100.)))
+            .when(self.history(), |m| m.right(px(12.)))
             .when(!self.history(), |m| m.right(px(14.)));
         for &(event, title) in tray::MENU {
             menu = menu.child(
@@ -655,33 +656,30 @@ impl DownloadsView {
     pub(super) fn menu_items(&self, d: &Download) -> Vec<(Act, &'static str, &'static str)> {
         let id = d.id;
         let cancel = d.status.queued();
-        let open = d.status == Status::Completed
-            && !d.missing
-            && !d.inaccessible
-            && desktop::openable_type(&d.path());
         let mut items = Vec::new();
-        if self.history() {
-            if open {
-                items.push((Act::Row(id), "Open", "file"));
-            }
-            if d.status != Status::Pausing {
-                let (glyph, title) = primary(d);
-                items.push((Act::Main(id), title, glyph));
-            }
+        if self.history() && d.status != Status::Pausing {
+            let (glyph, title) = primary(d);
+            items.push((Act::Main(id), title, glyph));
         }
         items.extend([
             (Act::Details(id), "Download details", "info"),
             (Act::Copy(id), "Copy download link", "copy"),
-            (
+        ]);
+        if d.podcast.is_none() || cancel || d.status == Status::Failed {
+            items.push((
                 Act::Delete(id),
-                if cancel {
+                if cancel || d.podcast.is_some() {
                     "Cancel download"
                 } else {
                     "Remove from history"
                 },
-                if cancel { "x" } else { "trash-2" },
-            ),
-        ]);
+                if cancel || d.podcast.is_some() {
+                    "x"
+                } else {
+                    "trash-2"
+                },
+            ));
+        }
         items
     }
 
@@ -722,6 +720,115 @@ impl DownloadsView {
         }
         menu.on_mouse_down_out(cx.listener(|s, _, w, cx| s.dismiss(w, cx)))
     }
+    fn download_details(&self, d: &Download, t: Theme, cx: &mut Context<Self>) -> Div {
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .text_size(px(13.))
+            .text_color(rgb(t.muted));
+        body = body
+            .child(
+                div()
+                    .text_color(rgb(t.text))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(wrappable(&d.name)),
+            )
+            .child(description(d, &meta(d)));
+        if let Some(percent) = percent(d) {
+            body = body.child(bar(percent, t, d.status == Status::Downloading))
+        }
+        let mut fields = vec![
+            ("Added", date(d.created, true)),
+            (
+                "Mode",
+                if let Some(media) = &d.media {
+                    if media.is_audio() {
+                        "Media audio".into()
+                    } else {
+                        "Media video".into()
+                    }
+                } else if d.parallel() {
+                    "Parallel".into()
+                } else {
+                    "Single stream".into()
+                },
+            ),
+        ];
+        if d.parallel() {
+            fields.push(("Active requests", d.active.to_string()));
+            fields.push(("Chunks saved", format!("{} of {}", d.saved, d.parts)));
+        }
+        if d.status.queued() || d.status == Status::Failed {
+            fields.push((
+                "Resume",
+                if d.media.is_some() && !d.needs_restart {
+                    "Checks source before resuming".into()
+                } else if d.parallel() && !d.needs_restart {
+                    "Available".into()
+                } else if d.status == Status::Queued || d.retry_after.is_some() {
+                    "Checking…".into()
+                } else {
+                    "Restart required".into()
+                },
+            ));
+        }
+        fields.push((
+            "Duration",
+            if d.elapsed_ms > 0 {
+                time(d.elapsed_ms.div_ceil(1000))
+            } else {
+                "—".into()
+            },
+        ));
+        fields.push((
+            "Avg. speed",
+            if d.elapsed_ms > 0 {
+                format!(
+                    "{}/s",
+                    bytes((d.bytes as f64 * 1000. / d.elapsed_ms as f64) as u64)
+                )
+            } else {
+                "—".into()
+            },
+        ));
+        fields.push(("Attempts", d.attempts.map_or("—".into(), |n| n.to_string())));
+        let mut stats = div().flex().flex_col().gap(px(2.));
+        for (key, value) in fields {
+            stats = stats.child(
+                div()
+                    .flex()
+                    .child(div().flex_1().child(key))
+                    .child(div().text_color(rgb(t.text)).child(value)),
+            );
+        }
+        body = body.child(stats);
+        for (action, title, value) in [
+            (Act::Copy(d.id), "Copy download link", d.url.clone()),
+            (
+                Act::CopyPath(d.id),
+                "Copy path",
+                d.path().display().to_string(),
+            ),
+        ] {
+            body = body.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(12.))
+                            .child(wrappable(&value)),
+                    )
+                    .child(tool(action, "copy", title, t, cx)),
+            );
+        }
+        body
+    }
+
     fn dialog(&self, sheet: Sheet, t: Theme, w: &Window, cx: &mut Context<Self>) -> Stateful<Div> {
         let mut body = div()
             .flex()
@@ -890,107 +997,15 @@ impl DownloadsView {
                 }
                 "New download"
             }
+            Sheet::Podcast(kind) => {
+                let (title, form, buttons) = self.podcast_form(kind, t, cx);
+                body = form;
+                actions = buttons;
+                title
+            }
             Sheet::Details(id) => {
                 if let Some(d) = self.state.get(id) {
-                    body = body
-                        .child(
-                            div()
-                                .text_color(rgb(t.text))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(wrappable(&d.name)),
-                        )
-                        .child(description(d, &meta(d)));
-                    if let Some(percent) = percent(d) {
-                        body = body.child(bar(percent, t, d.status == Status::Downloading))
-                    }
-                    let mut fields = vec![
-                        ("Added", date(d.created, true)),
-                        (
-                            "Mode",
-                            if let Some(media) = &d.media {
-                                if media.is_audio() {
-                                    "Media audio".into()
-                                } else {
-                                    "Media video".into()
-                                }
-                            } else if d.parallel() {
-                                "Parallel".into()
-                            } else {
-                                "Single stream".into()
-                            },
-                        ),
-                    ];
-                    if d.parallel() {
-                        fields.push(("Active requests", d.active.to_string()));
-                        fields.push(("Chunks saved", format!("{} of {}", d.saved, d.parts)));
-                    }
-                    if d.status.queued() || d.status == Status::Failed {
-                        fields.push((
-                            "Resume",
-                            if d.media.is_some() && !d.needs_restart {
-                                "Checks source before resuming".into()
-                            } else if d.parallel() && !d.needs_restart {
-                                "Available".into()
-                            } else if d.status == Status::Queued || d.retry_after.is_some() {
-                                "Checking…".into()
-                            } else {
-                                "Restart required".into()
-                            },
-                        ));
-                    }
-                    fields.push((
-                        "Duration",
-                        if d.elapsed_ms > 0 {
-                            time(d.elapsed_ms.div_ceil(1000))
-                        } else {
-                            "—".into()
-                        },
-                    ));
-                    fields.push((
-                        "Avg. speed",
-                        if d.elapsed_ms > 0 {
-                            format!(
-                                "{}/s",
-                                bytes((d.bytes as f64 * 1000. / d.elapsed_ms as f64) as u64)
-                            )
-                        } else {
-                            "—".into()
-                        },
-                    ));
-                    fields.push(("Attempts", d.attempts.map_or("—".into(), |n| n.to_string())));
-                    let mut stats = div().flex().flex_col().gap(px(2.));
-                    for (key, value) in fields {
-                        stats = stats.child(
-                            div()
-                                .flex()
-                                .child(div().flex_1().child(key))
-                                .child(div().text_color(rgb(t.text)).child(value)),
-                        );
-                    }
-                    body = body.child(stats);
-                    for (action, title, value) in [
-                        (Act::Copy(id), "Copy download link", d.url.clone()),
-                        (
-                            Act::CopyPath(id),
-                            "Copy path",
-                            d.path().display().to_string(),
-                        ),
-                    ] {
-                        body = body.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .text_size(px(12.))
-                                        .child(wrappable(&value)),
-                                )
-                                .child(tool(action, "copy", title, t, cx)),
-                        );
-                    }
+                    body = body.child(self.download_details(d, t, cx));
                     actions = actions.child(text_button(Act::Dismiss, "Close", t, cx));
                     let (_, title) = primary(d);
                     if d.status != Status::Pausing {
@@ -1030,6 +1045,14 @@ impl DownloadsView {
                         "Cancel download",
                         "Brook will discard the partially downloaded data.",
                     ),
+                    Decision::Remove if self.state.get(id).is_some_and(|d| d.podcast.is_some()) => {
+                        (
+                            "Discard download progress?",
+                            "Keep progress",
+                            "Discard progress",
+                            "Brook will discard the partially downloaded data. You can download this episode again later.",
+                        )
+                    }
                     Decision::Remove => (
                         "Remove from history?",
                         "Keep progress",
@@ -1263,7 +1286,7 @@ impl Render for DownloadsView {
                     w.remove_window()
                 }
             }))
-            .child(self.content(t, cx));
+            .child(self.content(w, t, cx));
         if let Some(sheet) = self.sheet {
             let mut overlay = div()
                 .id("overlay")

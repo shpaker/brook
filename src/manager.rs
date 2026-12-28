@@ -1,3 +1,4 @@
+mod podcasts;
 pub(crate) mod requests;
 
 use std::collections::{
@@ -40,10 +41,12 @@ use crate::{
     Status,
     files,
     http,
+    podcast,
 };
 
 #[derive(Debug)]
 pub enum Command {
+    Podcast(podcast::Action),
     Add {
         url: String,
         folder: PathBuf,
@@ -79,6 +82,8 @@ impl Command {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DownloadOutcome {
     pub id: Uuid,
+    pub podcast: Option<Uuid>,
+    pub podcast_automatic: bool,
     pub status: Status,
     pub name: String,
 }
@@ -86,6 +91,7 @@ pub struct DownloadOutcome {
 #[derive(Clone, Debug)]
 pub struct Snapshot {
     pub downloads: Downloads,
+    pub podcasts: Arc<podcast::Library>,
     pub folder: PathBuf,
     pub window: Option<(u32, u32)>,
     pub selection: Option<(u64, Uuid)>,
@@ -139,6 +145,7 @@ impl DownloadManager {
         let (tx, rx) = mpsc::unbounded_channel();
         let (events, reports) = mpsc::unbounded_channel();
         let snapshot = Snapshot {
+            podcasts: Arc::new(db.podcasts(&jobs)?),
             downloads: Downloads::new(&jobs),
             folder: settings.folder.clone(),
             window: settings.window,
@@ -151,6 +158,7 @@ impl DownloadManager {
         let (output, updates) = watch::channel(snapshot.clone());
         let core = Core {
             db,
+            podcasts: podcasts::Tasks::new()?,
             media_slot: Arc::new(Semaphore::new(1)),
             requests: requests::Queue::restore(&settings.cooldowns),
             settings,
@@ -262,6 +270,7 @@ impl Running {
 
 struct Core {
     db: Db,
+    podcasts: podcasts::Tasks,
     media_slot: Arc<Semaphore>,
     settings: Settings,
     jobs: Vec<Job>,
@@ -286,18 +295,26 @@ impl Core {
         let mut tick = tokio::time::interval(Duration::from_millis(80));
         let mut audit = tokio::time::interval(Duration::from_secs(3));
         let mut closing = false;
+        self.restore_podcasts();
         loop {
             let result = tokio::select! {
                 cmd = commands.recv(), if !closing => match cmd {
                     Some(request) => self.handle_command(request, &out),
                     None => {
                         closing = true;
+                        self.podcasts.stop();
                         self.pause_all();
                         Ok(())
                     }
                 },
                 Some((id, event)) = events.recv() => self.handle_event(id, event),
+                Some(result) = self.podcasts.tasks.join_next(), if !closing && !self.podcasts.tasks.is_empty() => {
+                    result.map_err(Into::into).and_then(|event| self.podcast_event(event))
+                }
                 _ = audit.tick() => {
+                    if !closing && !self.pausing && !self.snapshot.paused_all && self.podcasts.due() {
+                        self.refresh_podcasts(None);
+                    }
                     self.check_files();
                     self.save_limits()
                 }
@@ -456,9 +473,12 @@ impl Core {
             d.status,
             Status::Completed | Status::Failed | Status::Interrupted
         ) {
+            let podcast_automatic = self.automatic_episode(d);
             self.subscribers.retain(|tx| {
                 tx.send(DownloadOutcome {
                     id: d.id,
+                    podcast: d.podcast,
+                    podcast_automatic,
                     status: d.status,
                     name: d.name.clone(),
                 })
@@ -505,6 +525,7 @@ impl Core {
         ensure!(!self.pausing, "Pausing downloads");
         self.snapshot.paused_all = false;
         let id = match cmd {
+            Podcast(action) => return self.podcast_command(action),
             PauseAll => {
                 self.save_limits()?;
                 for job in self.jobs.iter_mut().filter(|j| j.view.unsaved) {
@@ -576,6 +597,11 @@ impl Core {
                 self.cancel(idx)?
             }
         } else if matches!(cmd, Remove(_)) && !d.status.queued() {
+            if d.podcast.is_some() && d.status == Status::Failed {
+                self.cancel(idx)?;
+                return Ok(None);
+            }
+            ensure!(d.podcast.is_none(), "Manage this episode in Podcasts");
             files::clean_copy(&mut self.jobs[idx])?;
             self.db.remove([&self.jobs[idx]])?;
             if let Some(p) = self.jobs.remove(idx).partial {
@@ -618,6 +644,7 @@ impl Core {
                 && j.view.status.queued()
                 && j.view.url == d.url
                 && j.view.folder == d.folder
+                && j.view.podcast == d.podcast
                 && match (&j.view.media, &d.media) {
                     (None, None) => true,
                     (Some(a), Some(b)) => a.same_output(b),
@@ -667,18 +694,59 @@ impl Core {
             let part = self.db.complete(job);
             self.emit_outcome(i);
             self.cleanup(&part?);
+            self.prune_podcast(i)?;
             return Ok(());
         }
         let previous = job.view.clone();
+        // Publishers rotate signed links. Never switch sources underneath a
+        // checkpoint unless the user has explicitly requested a restart.
+        if (job.partial.is_none() || restart)
+            && let Some(show) = job.view.podcast
+            && let Some(episode) = self
+                .snapshot
+                .podcasts
+                .shows
+                .iter()
+                .find(|s| s.id == show)
+                .and_then(|s| s.episodes.iter().find(|e| e.download == Some(id)))
+            && episode.url != job.view.url
+        {
+            let url = http::parse_url(&episode.url)?;
+            job.view.domain = url.host_str().unwrap_or_default().into();
+            job.view.url = url.into();
+            job.view.name = episode.filename();
+        }
         job.view.set_status(Status::Queued);
         if let Err(e) = self.db.save(job) {
             job.view = previous;
             return Err(e);
         }
         job.view.unsaved = false;
+        self.launch(i, restart);
+        Ok(())
+    }
+
+    fn launch(&mut self, i: usize, restart: bool) {
+        let job = &self.jobs[i];
+        let id = job.view.id;
         let (stop, _) = watch::channel(false);
+        let feed = job.view.podcast.map(|id| {
+            self.snapshot
+                .podcasts
+                .shows
+                .iter()
+                .find(|show| show.id == id)
+                .expect("Podcast job without a subscription")
+                .url
+                .clone()
+        });
         let work = Transfer {
-            client: self.client.clone(),
+            client: if feed.is_some() {
+                self.podcasts.client.clone()
+            } else {
+                self.client.clone()
+            },
+            feed,
             tx: self.events.clone(),
             id,
             stop: stop.clone(),
@@ -709,7 +777,6 @@ impl Core {
         } else {
             tokio::spawn(work.run(job.clone(), self.settings.policy, restart));
         }
-        Ok(())
     }
     fn report(&mut self, id: Uuid, event: Event) -> Result<()> {
         let idx = self.index(id)?;
@@ -718,6 +785,9 @@ impl Core {
             self.jobs[idx].view.unsaved = result.is_err();
             // Publication and automatic fallback can temporarily mark a job interrupted.
             self.emit_outcome(idx);
+            if result.is_ok() && self.jobs[idx].view.status == Status::Completed {
+                self.prune_podcast(idx)?;
+            }
             return result;
         }
         let r = self.running.get_mut(&id).context("Download has stopped")?;
@@ -735,7 +805,9 @@ impl Core {
             }
             let mut j = self.jobs[idx].clone();
             let d = &mut j.view;
-            let name = files::available(&d.folder, &base, |path| {
+            // A feed's enclosure server must not select an executable filename.
+            let base = if d.podcast.is_some() { &d.name } else { &base };
+            let name = files::available(&d.folder, base, |path| {
                 self.jobs.iter().any(|x| {
                     x.view.id != id
                         && (x.view.status.queued() || x.partial.is_some())
@@ -866,6 +938,10 @@ impl Core {
             self.db.save(job)?;
             anyhow::bail!("Could not save download state")
         }
+        let result = result.and_then(|total| {
+            ensure!(d.podcast.is_none() || total > 0, "Empty podcast episode");
+            Ok(total)
+        });
         match result {
             Ok(total) => {
                 d.bytes = total;

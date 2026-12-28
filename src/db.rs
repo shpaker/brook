@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod crash;
 mod legacy;
+mod podcasts;
 #[cfg(test)]
 pub(crate) fn fault(point: &str) {
     if std::env::var("BROOK_TEST_ABORT").is_ok_and(|s| s == point) {
@@ -124,7 +125,7 @@ impl Db {
         let mut conn = Connection::open(&path)?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         match version {
-            5 | 6 => {}
+            5..=7 => {}
             4 => {
                 let tx = conn.transaction()?;
                 tx.prepare("SELECT id, data FROM downloads")?;
@@ -160,9 +161,16 @@ impl Db {
                 let mut job: Job = serde_json::from_str(&row.get::<_, String>(1)?)?;
                 let d = &mut job.view;
                 if let Some(media) = &d.media {
-                    ensure!(version == 6, "Unexpected media record");
+                    ensure!(version >= 6, "Unexpected media record");
                     crate::http::media_url(&d.url)?;
                     media.validate()?;
+                }
+                if d.podcast.is_some() {
+                    ensure!(
+                        version == 7 && d.media.is_none(),
+                        "Unexpected podcast record"
+                    );
+                    crate::http::parse_url(&d.url)?;
                 }
                 ensure!(
                     d.id.to_string() == row.get::<_, String>(0)?
@@ -282,6 +290,9 @@ impl Db {
         save(&tx, job)?;
         if let Some(p) = old {
             queue_cleanup(&tx, job.view.id, p)?;
+            if job.view.podcast.is_some() && job.view.status == crate::Status::Completed {
+                podcasts::published(&tx, &job.view, p)?;
+            }
         }
         if let Some(p) = &job.partial {
             tx.execute(

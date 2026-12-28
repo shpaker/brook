@@ -10,7 +10,10 @@ pub(super) fn notification(
     enabled: bool,
     downloads_active: bool,
 ) -> Option<SystemNotification> {
-    if !enabled || downloads_active {
+    if !enabled
+        || downloads_active
+        || outcome.podcast_automatic && outcome.status == Status::Completed
+    {
         return None;
     }
     let title = match outcome.status {
@@ -64,6 +67,8 @@ mod tests {
             id: Uuid::new_v4(),
             status,
             name: "café.zip".into(),
+            podcast: None,
+            podcast_automatic: false,
         }
     }
 
@@ -99,5 +104,20 @@ mod tests {
             assert!(notification(outcome(status), true, false).is_none());
         }
         assert_eq!(target("unrelated"), None);
+    }
+
+    #[test]
+    fn automatic_podcast_successes_are_quiet() {
+        let show = Some(Uuid::new_v4());
+        let mut automatic = outcome(Status::Completed);
+        automatic.podcast = show;
+        automatic.podcast_automatic = true;
+        assert!(notification(automatic.clone(), true, false).is_none());
+        automatic.status = Status::Failed;
+        assert!(notification(automatic, true, false).is_some());
+
+        let mut manual = outcome(Status::Completed);
+        manual.podcast = show;
+        assert!(notification(manual, true, false).is_some());
     }
 }

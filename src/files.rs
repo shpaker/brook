@@ -153,6 +153,86 @@ pub(crate) fn folder(path: &Path) -> Result<PathBuf> {
     discard_id(&probe, identity(&file)?)?;
     Ok(folder)
 }
+
+/// Never follow a feed-selected folder through a link to another location.
+pub(crate) fn podcast_folder(root: &Path, title: &str, id: Uuid) -> Result<PathBuf> {
+    let mut path = folder(root)?;
+    let name = safe_name(&title.replace(['/', '\\'], "_"));
+    let name = &name[..name.floor_char_boundary(100)];
+    for subdir in [
+        "Podcasts".to_string(),
+        format!("{name} ({:.8})", id.simple().to_string()),
+    ] {
+        path.push(subdir);
+        match fs::create_dir(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e.into()),
+        }
+        ensure!(
+            path.symlink_metadata()?.is_dir() && path.canonicalize()? == path,
+            "The podcast folder was replaced"
+        );
+    }
+    Ok(path)
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct PodcastFile {
+    output: PartialFile,
+    len: u64,
+    modified: std::time::SystemTime,
+}
+
+impl PodcastFile {
+    pub(crate) fn published(d: &crate::Download, part: &PartialFile) -> Result<Self> {
+        let mut output = part.clone();
+        output.path = d.path();
+        if let Some((id, true)) = part.copy_id {
+            output.identity = id;
+        } else if part
+            .path
+            .symlink_metadata()
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        {
+            // An exclusive move can change the file ID on name-based volumes.
+            // As in recover_published, the original digests remain mandatory.
+            output.identity = file_id::get_file_id(&output.path)?;
+        }
+        let len = d.total.context("Missing podcast size")?;
+        let file = checked_open(&output.path, output.identity, Some(len), false)?;
+        let modified = file.metadata()?.modified()?;
+        Ok(Self {
+            output,
+            len,
+            modified,
+        })
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.output.path
+    }
+
+    pub(crate) fn discard(mut self, stop: &tokio::sync::watch::Receiver<bool>) -> Result<()> {
+        let p = &mut self.output;
+        ensure!(
+            p.path.canonicalize()? == p.path
+                && p.complete
+                && p.valid_map(Some(self.len))
+                && p.is_complete()
+                && (p.plan.is_some() || p.stream_hash.is_some())
+                && p.saved.values().all(|v| !v.is_empty()),
+            "Unverified podcast file"
+        );
+        verify(p, Some(self.len), stop)?;
+        let file = checked_open(&p.path, p.identity, Some(self.len), false)?;
+        ensure!(
+            file.metadata()?.modified()? == self.modified && !*stop.borrow(),
+            "Podcast file changed"
+        );
+        discard_id(&p.path, p.identity)
+    }
+}
 pub(crate) fn expand(path: &Path) -> PathBuf {
     if let Ok(rest) = path.strip_prefix("~")
         && let Some(home) = directories::BaseDirs::new()

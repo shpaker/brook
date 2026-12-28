@@ -70,6 +70,7 @@ pub(crate) enum Event {
 #[derive(Clone)]
 pub(crate) struct Transfer {
     pub client: Client,
+    pub feed: Option<String>,
     pub tx: mpsc::UnboundedSender<(Uuid, Event)>,
     pub id: Uuid,
     pub stop: watch::Sender<bool>,
@@ -118,6 +119,9 @@ impl Transfer {
         let mut url = http::parse_url(source)?;
         let mut redirects = 0;
         loop {
+            if let Some(feed) = &self.feed {
+                http::podcast_target(Some(feed), &url)?;
+            }
             let (tx, rx) = oneshot::channel();
             self.send(Event::Acquire(url.origin().ascii_serialization(), tx));
             let permit = self.interruptible(async { Ok(rx.await?) }).await?;
@@ -128,7 +132,12 @@ impl Transfer {
                 .interruptible(http::get(&self.client, &url, request))
                 .await?
             {
-                http::Reply::Response(response) => return Ok((response, permit)),
+                http::Reply::Response(response) => {
+                    if self.feed.is_some() {
+                        http::episode_response(&response)?;
+                    }
+                    return Ok((response, permit));
+                }
                 http::Reply::Redirect(next) => {
                     redirects += 1;
                     anyhow::ensure!(redirects <= 10, "Too many redirects");

@@ -36,7 +36,7 @@ pub(crate) enum Event {
 pub(super) const MENU: &[(Event, &str)] = &[
     (Event::Show, "Show Brook"),
     (Event::Add, "New Download…"),
-    (Event::History, "Show All Downloads"),
+    (Event::History, "Open Library"),
     (Event::Settings, "Settings…"),
     (Event::Updates, "Check for Updates…"),
     (Event::About, "About Brook"),

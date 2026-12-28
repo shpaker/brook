@@ -11,7 +11,7 @@ required-features = ["desktop"]
 
 [features]
 default = ["desktop"]
-desktop = ["dep:gpui", "dep:gpui_platform", "dep:chrono", "dep:unicode-segmentation",
+desktop = ["dep:gpui", "dep:gpui_platform", "dep:unicode-segmentation",
            "dep:image", "dep:semver",
            "dep:tar", "dep:flate2", "dep:zip", "dep:tray-icon", "dep:ksni",
            "dep:objc2", "dep:objc2-foundation",
@@ -23,6 +23,7 @@ anyhow = "1"
 directories = "6"
 futures-util = "0.3"
 httpdate = "1"
+quick-xml = "0.41"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream"] }
 rusqlite = { version = "0.44", features = ["bundled", "backup"] }
 serde = { version = "1", features = ["derive"] }
@@ -36,7 +37,7 @@ file-id = { version = "0.2", features = ["serde"] }
 blake3 = "1"
 gpui = { version = "0.3.0", optional = true }
 gpui_platform = { version = "0.3.0", features = ["runtime_shaders", "font-kit", "wayland", "x11"], optional = true }
-chrono = { version = "0.4", optional = true }
+chrono = "0.4"
 unicode-segmentation = { version = "1", optional = true }
 
 ed25519-dalek = { version = "3", features = ["pem"] }
