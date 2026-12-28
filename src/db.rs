@@ -1,6 +1,6 @@
 #[cfg(test)]
 mod crash;
-mod legacy;
+mod podcasts;
 #[cfg(test)]
 pub(crate) fn fault(point: &str) {
     if std::env::var("BROOK_TEST_ABORT").is_ok_and(|s| s == point) {
@@ -45,6 +45,7 @@ use crate::download::{
 };
 use crate::files;
 use crate::manager::requests::Cooldown;
+use crate::podcast::Library;
 
 pub(crate) struct Db {
     conn: Connection,
@@ -88,16 +89,17 @@ impl Settings {
         Ok(settings)
     }
 }
+const SCHEMA_VERSION: i64 = 7;
 const SCHEMA: &str = "
 CREATE TABLE downloads(id TEXT PRIMARY KEY, data TEXT NOT NULL);
 CREATE TABLE settings(id INTEGER PRIMARY KEY CHECK(id=1), data TEXT NOT NULL);
-";
-const JOURNAL: &str = "
 CREATE TABLE file_ops(path TEXT PRIMARY KEY, owner TEXT NOT NULL, identity TEXT);
-PRAGMA user_version=5;";
+CREATE TABLE podcasts(id INTEGER PRIMARY KEY CHECK(id=1), data TEXT NOT NULL);
+CREATE TABLE podcast_files(id TEXT PRIMARY KEY, data TEXT NOT NULL, retired INTEGER NOT NULL DEFAULT 0);
+";
 
 impl Db {
-    pub fn open(root: Option<PathBuf>) -> Result<(Self, Settings, Vec<Job>)> {
+    pub fn open(root: Option<PathBuf>) -> Result<(Self, Settings, Vec<Job>, Library)> {
         let dirs = ProjectDirs::from("", "", "brook").context("No profile folder")?;
         let data = root.as_deref().unwrap_or(dirs.data_dir());
         let cache = root.as_deref().unwrap_or(dirs.cache_dir());
@@ -115,39 +117,15 @@ impl Db {
         })?;
         fs::create_dir_all(data)?;
         let path = data.join("brook.db");
-        let exists = path.try_exists()?;
-        let initial = if !exists {
-            Some(Settings::initial(config)?)
-        } else {
-            None
-        };
         let mut conn = Connection::open(&path)?;
-        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
         match version {
-            5 | 6 => {}
-            4 => {
-                let tx = conn.transaction()?;
-                tx.prepare("SELECT id, data FROM downloads")?;
-                tx.prepare("SELECT id, data FROM settings")?;
-                tx.execute_batch(JOURNAL)?;
-                #[cfg(test)]
-                fault("migration");
-                tx.commit()?;
-            }
-            0 if !exists || empty_database(&conn)? => {
-                let initial = match initial {
-                    Some(s) => s,
-                    None => Settings::initial(config)?,
-                };
-                init(&mut conn, &initial, false)?;
-            }
-            1 if legacy::known(&conn).unwrap_or(false) => {
-                let settings = Settings::initial(config)?;
-                let backup = data.join(format!("brook-v1-{}.db.bak", Uuid::new_v4()));
-                conn.backup(rusqlite::MAIN_DB, &backup, rusqlite::backup::NO_PROGRESS)?;
-                init(&mut conn, &settings, true)?;
-            }
-            _ => bail!("Unsupported database format in {}", data.display()),
+            SCHEMA_VERSION => {}
+            0 if empty_database(&conn)? => init(&mut conn, &Settings::initial(config)?)?,
+            _ => bail!(
+                "Unsupported database format in {} (version {version}, expected {SCHEMA_VERSION}). Use a new profile.",
+                data.display()
+            ),
         }
         let raw: String =
             conn.query_row("SELECT data FROM settings WHERE id=1", [], |r| r.get(0))?;
@@ -160,9 +138,12 @@ impl Db {
                 let mut job: Job = serde_json::from_str(&row.get::<_, String>(1)?)?;
                 let d = &mut job.view;
                 if let Some(media) = &d.media {
-                    ensure!(version == 6, "Unexpected media record");
                     crate::http::media_url(&d.url)?;
                     media.validate()?;
+                }
+                if d.podcast.is_some() {
+                    ensure!(d.media.is_none(), "Unexpected podcast record");
+                    crate::http::parse_url(&d.url)?;
                 }
                 ensure!(
                     d.id.to_string() == row.get::<_, String>(0)?
@@ -176,10 +157,7 @@ impl Db {
                 if let Some(p) = &job.partial {
                     if !files::owned_path(d, &p.path)
                         || !p.valid_map(d.total)
-                        || d.media.is_some()
-                            && (p.source != d.url
-                                || p.plan.is_some()
-                                || p.complete && p.stream_hash.is_none())
+                        || d.media.is_some() && (p.source != d.url || p.plan.is_some())
                     {
                         job.detach_partial(
                             "Invalid temporary file or chunk map. Original file kept.",
@@ -207,6 +185,12 @@ impl Db {
             _lock: lock,
             root: data.to_owned(),
         };
+        // Validate the profile before recovery can change a file or a row.
+        db.conn
+            .prepare("SELECT path,owner,identity FROM file_ops")?;
+        db.conn
+            .prepare("SELECT id,data,retired FROM podcast_files")?;
+        let podcasts = db.podcasts(&jobs)?;
         for job in &mut jobs {
             if let Err(e) = files::clean_copy(job) {
                 job.view.error = Some(e.to_string());
@@ -219,22 +203,9 @@ impl Db {
             }
         }
         db.retry_cleanup(&jobs)?;
-        Ok((db, settings, jobs))
+        Ok((db, settings, jobs, podcasts))
     }
     pub fn save(&self, j: &Job) -> Result<()> {
-        // Mark the profile in the same commit as its first media job. Older
-        // builds would otherwise ignore the selection and download the HTML.
-        if j.view.media.is_some()
-            && self
-                .conn
-                .pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))?
-                == 5
-        {
-            let tx = self.conn.unchecked_transaction()?;
-            tx.pragma_update(None, "user_version", 6)?;
-            save(&tx, j)?;
-            return Ok(tx.commit()?);
-        }
         save(&self.conn, j)
     }
     pub fn settings(&self, s: &Settings) -> Result<()> {
@@ -282,6 +253,9 @@ impl Db {
         save(&tx, job)?;
         if let Some(p) = old {
             queue_cleanup(&tx, job.view.id, p)?;
+            if job.view.podcast.is_some() && job.view.status == crate::Status::Completed {
+                podcasts::published(&tx, &job.view, p)?;
+            }
         }
         if let Some(p) = &job.partial {
             tx.execute(
@@ -386,7 +360,7 @@ fn queue_cleanup(tx: &Connection, id: Uuid, p: &PartialFile) -> Result<()> {
     )?;
     Ok(())
 }
-// Imported names can collide, including through an alias on a case-insensitive volume.
+// Distinct names can refer to the same file, including on case-insensitive volumes.
 fn check_ownership(jobs: &mut [Job]) {
     let mut owners = HashMap::new();
     for p in jobs.iter().filter_map(|j| j.partial.as_ref()) {
@@ -430,20 +404,17 @@ fn settings(c: &Connection, s: &Settings) -> Result<()> {
     )?;
     Ok(())
 }
-fn init(conn: &mut Connection, initial: &Settings, upgrade: bool) -> Result<()> {
+fn init(conn: &mut Connection, initial: &Settings) -> Result<()> {
     let tx = conn.transaction()?;
     tx.execute_batch(SCHEMA)?;
-    tx.execute_batch(JOURNAL)?;
     settings(&tx, initial)?;
+    tx.execute(
+        "INSERT INTO podcasts VALUES(1,?)",
+        [serde_json::to_string(&Library::default())?],
+    )?;
+    tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     #[cfg(test)]
-    if !upgrade {
-        fault("init");
-    }
-    if upgrade {
-        legacy::import(&tx)?;
-        #[cfg(test)]
-        fault("import");
-    }
+    fault("init");
     let integrity: String = tx.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
     ensure!(integrity == "ok", "Database integrity check failed");
     tx.commit()?;

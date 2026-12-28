@@ -1,5 +1,4 @@
 use std::io::Cursor;
-use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,6 +11,7 @@ use brook::media::{
     Info,
     Selection,
 };
+use brook::public_address;
 use gpui::{
     Image,
     ImageFormat,
@@ -135,6 +135,20 @@ impl Options {
 // A publisher controls the thumbnail URL. Fetch only HTTPS from a public
 // address, without redirects or any browser credentials, and keep it optional.
 pub(super) fn thumbnail(raw: &str) -> Result<Arc<Image>> {
+    load_image(raw, PREVIEW_WIDTH * 2, PREVIEW_HEIGHT * 2, 1 << 20, 2048)
+}
+
+pub(super) fn cover(raw: &str) -> Result<Arc<Image>> {
+    load_image(raw, 384, 384, 4 << 20, 3200)
+}
+
+fn load_image(
+    raw: &str,
+    width: u32,
+    height: u32,
+    limit: usize,
+    max_side: u32,
+) -> Result<Arc<Image>> {
     let url = brook::parse_url(raw)?;
     ensure!(
         url.scheme() == "https" && url.port().is_none(),
@@ -161,15 +175,14 @@ pub(super) fn thumbnail(raw: &str) -> Result<Arc<Image>> {
                 .timeout(Duration::from_secs(4))
                 .build()?;
             let mut response = client.get(url.clone()).send().await?;
-            const LIMIT: usize = 1 << 20;
             ensure!(
                 response.status() == reqwest::StatusCode::OK
-                    && response.content_length().is_none_or(|n| n <= LIMIT as u64),
+                    && response.content_length().is_none_or(|n| n <= limit as u64),
                 "Thumbnail unavailable"
             );
             let mut data = Vec::new();
             while let Some(chunk) = response.chunk().await? {
-                ensure!(data.len() + chunk.len() <= LIMIT, "Thumbnail too large");
+                ensure!(data.len() + chunk.len() <= limit, "Thumbnail too large");
                 data.extend_from_slice(&chunk);
             }
             Ok::<_, anyhow::Error>(data)
@@ -183,12 +196,11 @@ pub(super) fn thumbnail(raw: &str) -> Result<Arc<Image>> {
         "Unsupported thumbnail format"
     );
     let mut limits = image::Limits::default();
-    limits.max_image_width = Some(2048);
-    limits.max_image_height = Some(2048);
-    limits.max_alloc = Some(24 << 20);
+    limits.max_image_width = Some(max_side);
+    limits.max_image_height = Some(max_side);
+    limits.max_alloc = Some(6 * u64::from(max_side).pow(2));
     reader.limits(limits);
     let decoded = reader.decode()?;
-    let (width, height) = (PREVIEW_WIDTH * 2, PREVIEW_HEIGHT * 2);
     let scaled = decoded.thumbnail(width, height).into_rgba8();
     let mut fitted = image::RgbaImage::new(width, height);
     image::imageops::overlay(
@@ -203,30 +215,6 @@ pub(super) fn thumbnail(raw: &str) -> Result<Arc<Image>> {
         ImageFormat::Png,
         png.into_inner(),
     )))
-}
-
-fn public_address(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(ip) => {
-            let [a, b, c, _] = ip.octets();
-            !ip.is_private()
-                && !ip.is_loopback()
-                && !ip.is_link_local()
-                && !ip.is_documentation()
-                && a > 0
-                && a < 224
-                && !(a == 100 && (64..128).contains(&b))
-                && !(a == 192 && b == 0 && c == 0)
-                && !(a == 198 && (18..=19).contains(&b))
-        }
-        IpAddr::V6(ip) => ip.to_ipv4_mapped().map_or_else(
-            || {
-                let [a, b, ..] = ip.segments();
-                a & 0xe000 == 0x2000 && a != 0x2002 && (a, b) != (0x2001, 0x0db8)
-            },
-            |mapped| public_address(IpAddr::V4(mapped)),
-        ),
-    }
 }
 
 #[cfg(test)]

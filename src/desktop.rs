@@ -37,6 +37,8 @@ impl AssetSource for Icons {
             "plus",
             "rotate-ccw",
             "search",
+            "sidebar-right",
+            "sliders",
             "trash-2",
             "x"
         ))))
@@ -64,37 +66,15 @@ pub fn icon(path: &Path) -> (&'static str, u32) {
         _ => ("file", 0x788699),
     }
 }
-pub fn openable_type(path: &Path) -> bool {
-    matches!(
-        icon(path).0,
-        "file-image" | "file-music" | "file-video-camera" | "file-text"
-    ) && !path
-        .file_stem()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .contains('.')
-}
 
-pub fn open(path: &Path, reveal: bool, cx: &App) -> Result<(), &'static str> {
-    let metadata = path.symlink_metadata().map_err(|e| {
+pub fn reveal(path: &Path, cx: &App) -> Result<(), &'static str> {
+    path.symlink_metadata().map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             "File not found"
         } else {
             "File unavailable"
         }
     })?;
-    #[cfg(unix)]
-    let executable = {
-        use std::os::unix::fs::PermissionsExt;
-        metadata.permissions().mode() & 0o111 != 0
-    };
-    #[cfg(not(unix))]
-    let executable = false;
-    let safe = !executable && metadata.is_file() && openable_type(path);
-    if !reveal && safe {
-        cx.open_with_system(path)
-    } else {
-        cx.reveal_path(path)
-    }
+    cx.reveal_path(path);
     Ok(())
 }

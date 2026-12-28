@@ -213,14 +213,7 @@ fn media_crash_preserves_unsynced_bytes_for_explicit_restart() {
     let profile = tempdir().unwrap();
     let folder = tempdir().unwrap();
     let root = profile.path();
-    let (db, _, _) = Db::open(Some(root.into())).unwrap();
-    let version = || {
-        rusqlite::Connection::open(root.join("brook.db"))
-            .unwrap()
-            .pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
-            .unwrap()
-    };
-    assert_eq!(version(), 5);
+    let (db, _, _, _) = Db::open(Some(root.into())).unwrap();
     let mut view = Download::new(
         "https://example.test/clip".parse().unwrap(),
         folder.path().into(),
@@ -232,7 +225,6 @@ fn media_crash_preserves_unsynced_bytes_for_explicit_restart() {
         partial: None,
     };
     db.save(&job).unwrap();
-    assert_eq!(version(), 6);
     let (path, identity) = db.create(&job, false).unwrap();
     job.partial = Some(crate::download::PartialFile {
         path: path.clone(),

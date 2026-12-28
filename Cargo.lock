@@ -687,6 +687,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "percent-encoding",
  "process-wrap",
+ "quick-xml",
  "reqwest",
  "rusqlite",
  "rustix",

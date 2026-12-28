@@ -1,5 +1,6 @@
 pub(crate) mod media;
 
+use std::net::IpAddr;
 use std::ops::Range;
 use std::time::{
     Duration,
@@ -45,13 +46,154 @@ pub(crate) fn media_url(input: &str) -> Result<Url> {
 }
 
 pub(crate) fn client() -> Result<Client> {
-    Ok(Client::builder()
+    Ok(client_builder().build()?)
+}
+fn client_builder() -> reqwest::ClientBuilder {
+    Client::builder()
         // Each redirect target must pass the manager's origin limit.
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(12))
         .read_timeout(Duration::from_secs(30))
         .user_agent(concat!("Brook/", env!("CARGO_PKG_VERSION")))
+}
+
+/// Reject non-public destinations supplied by an untrusted media publisher.
+pub fn public_address(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => {
+            let [a, b, c, _] = ip.octets();
+            !ip.is_private()
+                && !ip.is_loopback()
+                && !ip.is_link_local()
+                && !ip.is_documentation()
+                && a > 0
+                && a < 224
+                && !(a == 100 && (64..128).contains(&b))
+                && !(a == 192 && b == 0 && c == 0)
+                && !(a == 198 && (18..=19).contains(&b))
+        }
+        IpAddr::V6(ip) => ip.to_ipv4_mapped().map_or_else(
+            || {
+                let [a, b, ..] = ip.segments();
+                a & 0xe000 == 0x2000 && a != 0x2002 && (a, b) != (0x2001, 0x0db8)
+            },
+            |mapped| public_address(IpAddr::V4(mapped)),
+        ),
+    }
+}
+
+// Filter the addresses the connector actually uses. Checking an earlier DNS
+// lookup would still let a publisher change the answer before the connection.
+struct PublicDns;
+impl reqwest::dns::Resolve for PublicDns {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        Box::pin(async move {
+            let addresses = tokio::net::lookup_host((name.as_str(), 0))
+                .await?
+                .filter(|addr| public_address(addr.ip()))
+                .collect::<Vec<_>>();
+            Ok(Box::new(addresses.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
+pub(crate) fn podcast_client() -> Result<Client> {
+    Ok(client_builder()
+        .no_proxy()
+        .dns_resolver(std::sync::Arc::new(PublicDns))
         .build()?)
+}
+
+// IP literals bypass DNS. An explicitly added loopback feed can reference its
+// own local files, but neither a remote feed nor Apple can opt into that.
+pub(crate) fn podcast_target(feed: Option<&str>, url: &Url) -> Result<()> {
+    let ip = match url.host().context("Missing podcast host")? {
+        url::Host::Domain(_) => return Ok(()),
+        url::Host::Ipv4(ip) => IpAddr::V4(ip),
+        url::Host::Ipv6(ip) => IpAddr::V6(ip),
+    };
+    ensure!(
+        public_address(ip)
+            || (ip.is_loopback()
+                && feed.is_some_and(|s| parse_url(s).is_ok_and(|f| f.origin() == url.origin()))),
+        "Unsupported podcast address"
+    );
+    Ok(())
+}
+
+pub(crate) async fn podcast_document(
+    client: &Client,
+    mut url: Url,
+    feed: Option<&str>,
+    limit: usize,
+) -> Result<Vec<u8>> {
+    for _ in 0..=5 {
+        podcast_target(feed, &url)?;
+        let response = client
+            .get(url)
+            .header(ACCEPT_ENCODING, "identity")
+            .send()
+            .await
+            .map_err(|e| e.without_url())?;
+        match reply(response)? {
+            Reply::Redirect(next) => url = next,
+            Reply::Limited(_) => anyhow::bail!("Podcast server rate limit reached"),
+            Reply::Response(mut r) => {
+                status(&r)?;
+                ensure!(
+                    r.status() == StatusCode::OK,
+                    "Expected a complete podcast document"
+                );
+                ensure!(
+                    r.content_length().is_none_or(|n| n <= limit as u64),
+                    "Podcast document too large"
+                );
+                let mut data = Vec::new();
+                while let Some(bytes) = r.chunk().await.map_err(|e| e.without_url())? {
+                    ensure!(
+                        data.len() + bytes.len() <= limit,
+                        "Podcast document too large"
+                    );
+                    data.extend_from_slice(&bytes);
+                }
+                return Ok(data);
+            }
+        }
+    }
+    anyhow::bail!("Too many podcast redirects")
+}
+
+/// A feed host can return a login or error page with HTTP 200. Publishing it
+/// as a new episode would also allow removal of a previously downloaded file.
+pub(crate) fn episode_response(response: &Response) -> Result<()> {
+    if response.status().is_success() {
+        ensure!(
+            response.content_length() != Some(0),
+            "Empty podcast episode"
+        );
+        if let Some(value) = header(response, CONTENT_TYPE) {
+            let mime = value
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            ensure!(
+                mime.starts_with("audio/")
+                    || matches!(
+                        mime.as_str(),
+                        "application/octet-stream"
+                            | "binary/octet-stream"
+                            | "application/ogg"
+                            | "application/mp4"
+                            | "video/mp4"
+                            | "video/webm"
+                    ),
+                "Expected podcast audio"
+            );
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn strong(tag: &str) -> bool {

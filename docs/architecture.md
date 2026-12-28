@@ -13,6 +13,14 @@ The [manager](../src/manager.rs) serializes commands and events and owns the dat
 
 [Chunk arithmetic](../src/chunks.rs) is independent of I/O. [Transfers](../src/transfer.rs) request permits before each HTTP operation, including redirects. [Response validation](../src/http.rs) handles validators, ranges, redirects and Retry-After. The [scheduler](../src/manager/requests.rs) updates origin limits and persists [cooldowns](chunking.md#rate-limits). File ownership and publication belong to [files.rs](../src/files.rs).
 
+## Podcast subscriptions
+
+The [subscription manager](../src/manager/podcasts.rs) schedules startup, interval and manual refreshes. Up to four [feed lookups](../src/podcast/feed.rs) run concurrently. Apple Podcasts links resolve to the publisher's RSS URL. Feed requests use a separate client that filters DNS results and checks literal addresses at each redirect. The feed reader bounds document size, nesting and episode count. It uses the RSS GUID for identity and falls back to the enclosure URL.
+
+Episode downloads use the normal transfer scheduler and checkpoint logic. The manager chooses a safe audio filename before starting the job. A feed update and the jobs it selects commit together in [SQLite](../src/db/podcasts.rs). The [profile](resume.md) records subscription settings, episode links and ownership evidence for completed files.
+
+Only successful automatic downloads count toward retention. The manager compares candidate IDs with the user's confirmation before a limit reduction or optional removal on unsubscribe. Cleanup verifies the published file's identity, size, modification time and saved hashes before deletion. A changed file stays on disk. [Subscription tests](../tests/podcasts.rs) exercise these rules with disposable profiles and local feeds.
+
 ## Public media
 
 [Local classification](../src/media.rs) only suggests which controls to show. Analysis runs in the background using a verified [tool bundle](media-tools.md). The manager persists the selected track IDs, format properties, original link and catalog revision. Session cookies and resolved stream URLs are excluded. The next attempt resolves the original link again.

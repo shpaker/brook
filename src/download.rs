@@ -50,6 +50,9 @@ impl Status {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Download {
     pub id: Uuid,
+    /// Subscription that owns this queue entry, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub podcast: Option<Uuid>,
     pub url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub media: Option<crate::media::Selection>,
@@ -63,7 +66,7 @@ pub struct Download {
     pub bytes: u64,
     pub parts: u32,
     pub saved: u32,
-    pub attempts: Option<u32>,
+    pub attempts: u32,
     pub elapsed_ms: u64,
     pub error: Option<String>,
     pub needs_restart: bool,
@@ -93,13 +96,15 @@ impl Download {
             && (self.bytes > 0 || self.media.is_some() && self.needs_restart)
     }
     pub fn can_clear_history(&self) -> bool {
-        matches!(self.status, Status::Completed | Status::Canceled)
+        self.podcast.is_none()
+            && matches!(self.status, Status::Completed | Status::Canceled)
             && !self.unsaved
             && !self.would_lose_progress()
     }
     pub(crate) fn new(url: url::Url, folder: PathBuf) -> Self {
         Self {
             id: Uuid::new_v4(),
+            podcast: None,
             domain: url.host_str().unwrap_or_default().into(),
             name: crate::files::filename(&url, None),
             url: url.into(),
@@ -112,7 +117,7 @@ impl Download {
             bytes: 0,
             parts: 0,
             saved: 0,
-            attempts: Some(1),
+            attempts: 1,
             elapsed_ms: 0,
             error: None,
             needs_restart: false,
@@ -140,7 +145,7 @@ pub(crate) struct PartialFile {
     pub source: String,
     pub etag: Option<String>,
     pub plan: Option<Plan>,
-    // A part is recorded only after the data is synced. Legacy entries have no digest.
+    // A part is recorded only after the data is synced.
     pub saved: BTreeMap<u32, String>,
     pub complete: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -148,7 +153,6 @@ pub(crate) struct PartialFile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     // Identity of the exclusively created target and whether its copy was synced.
     pub copy_id: Option<(file_id::FileId, bool)>,
-    #[serde(default)]
     pub single_on_restart: bool,
 }
 impl PartialFile {
@@ -157,9 +161,17 @@ impl PartialFile {
             Some(plan) => {
                 total == Some(plan.total)
                     && Plan::from_saved(plan.total, plan.size).is_ok()
-                    && self.saved.keys().all(|i| *i < plan.count())
+                    && self
+                        .saved
+                        .iter()
+                        .all(|(&i, hash)| i < plan.count() && !hash.is_empty())
             }
-            None => self.saved.is_empty() && (!self.complete || total.is_some()),
+            None => {
+                self.saved.is_empty()
+                    && (!self.complete
+                        || total.is_some()
+                            && self.stream_hash.as_ref().is_some_and(|h| !h.is_empty()))
+            }
         }
     }
 

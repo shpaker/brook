@@ -170,10 +170,7 @@ async fn outcomes_keep_every_live_attempt_without_replaying_history() {
         failed.id
     };
     m.send(Command::Retry(failed)).unwrap();
-    wait(&mut m, |d| {
-        d.status == Status::Failed && d.attempts == Some(2)
-    })
-    .await;
+    wait(&mut m, |d| d.status == Status::Failed && d.attempts == 2).await;
     let retry = outcomes.try_recv().unwrap();
     assert_eq!(retry.id, failed);
     assert_eq!(retry.status, Status::Failed);
@@ -323,7 +320,7 @@ async fn parallel_pause_restart_and_short_tail() {
     let requests = server.received_requests().await.unwrap();
     assert_eq!(requests.len() - count, 1 + 22 - paused.saved as usize);
     assert_eq!(done.saved, 22);
-    assert_eq!(done.attempts, Some(1));
+    assert_eq!(done.attempts, 1);
     let bytes = fs::read(done.path()).unwrap();
     assert_eq!(bytes.len(), len);
     assert!(
@@ -544,7 +541,7 @@ async fn broken_single_stream_requires_explicit_restart() {
         let done = wait(&mut m, |d| d.status == Status::Completed).await;
         assert_eq!(done.bytes, 6);
         assert_eq!(done.total, Some(6));
-        assert_eq!(done.attempts, Some(2));
+        assert_eq!(done.attempts, 2);
         assert_eq!(fs::read(done.path()).unwrap(), b"ABCDEF");
         thread.join().unwrap();
     }
@@ -812,7 +809,7 @@ async fn check_rejected_tail(tail: ResponseTemplate) {
     drop(m);
     let mut m = DownloadManager::open_in(dir.path()).unwrap();
     m.send(Command::Restart(d.id)).unwrap();
-    let done = wait(&mut m, |d| d.attempts == Some(2) && !d.status.busy()).await;
+    let done = wait(&mut m, |d| d.attempts == 2 && !d.status.busy()).await;
     assert_eq!(done.status, Status::Completed);
     assert_eq!(fs::read(done.path()).unwrap(), vec![9; 2 * MB]);
 }

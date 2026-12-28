@@ -28,7 +28,7 @@ App
 | [notifications.rs](../src/ui/notifications.rs) | Format download results for the system notification center and recover the download ID on activation. |
 | [presentation.rs](../src/ui/presentation.rs) | Derive the tray status and header speed from the same snapshot. Format row labels, sizes, dates and progress. |
 | [tray.rs](../src/ui/tray.rs) | Define events, menu commands, status and icon artwork shared by both adapters. |
-| [desktop.rs](../src/desktop.rs) and [update.rs](../src/ui/update.rs) | Open or reveal files, supply assets and handle platform-specific update operations. |
+| [desktop.rs](../src/desktop.rs) and [update.rs](../src/ui/update.rs) | Reveal files in the system file manager, supply assets and handle platform-specific update operations. |
 
 ## From a click to a window
 
@@ -38,7 +38,7 @@ A tray click, a menu choice or a shortcut enters the shell through the same even
 | --- | --- | --- |
 | Panel | Compact queue and five recent results | Hide the panel and keep the session. Losing focus also hides it, except during folder selection. |
 | Main | The same queue in a regular, resizable window | Request a safe exit. Offer to minimize while downloading so the queue stays accessible without a tray. |
-| Library | Searchable history with status filters | Release this window only. Keep the saved Main dimensions. |
+| Library | Files and Podcasts with separate lists and a collapsible inspector | Release this window only. Keep the saved Main dimensions. |
 | Settings | Default folder, download notifications and update controls | Keep saved preferences and any open draft. |
 | About Brook | Version and repository link | Release this window only. |
 
@@ -46,7 +46,9 @@ The [macOS and Windows adapter](../src/ui/tray/native.rs) converts the tray icon
 
 ## Library and settings
 
-The [Firefox Downloads Library](https://support.mozilla.org/en-US/kb/where-find-and-manage-downloaded-files-firefox) provides the interaction model. Brook uses its sidebar for transfer states. Search and status changes invalidate hidden selections. The list draws only the visible rows. Back and Forward keep the query while changing the status filter.
+The [Library](../src/ui/render/library.rs) sidebar switches between Files and Podcasts. Both sections have a searchable list and a collapsible inspector. Search and status changes invalidate hidden selections. The list draws only the visible rows. In Files, Back and Forward keep the query while changing the status filter.
+
+The [podcast view](../src/ui/podcasts.rs) tracks the selected show and episode key across updates. It sends subscription changes to the manager. The tray includes active episode transfers. Files history and Clear Downloads exclude them. Automatic episode successes are silent. A notification for an episode opens Podcasts.
 
 **Clear Downloads** captures the IDs of matching completed and canceled downloads before showing the count. The manager rechecks those IDs and excludes unsaved jobs and partial files. It removes the eligible records in one SQLite transaction before changing the snapshot. No downloaded files are deleted. Individual removals that could discard progress still require their own confirmation.
 
@@ -87,6 +89,7 @@ Use [WCAG 2.2](https://www.w3.org/TR/WCAG22/) as a reference for contrast, keybo
 | Tray and queue | Open the menu with the keyboard. Move between commands with the arrows. The information icon opens About and an available update has its own action. |
 | New download and media | The **×** button and Esc clear the draft. Back returns to the address. Tab to an option in the quality or format picker. Esc returns focus to the picker and a second Esc clears the draft. Hiding the tray panel keeps the draft. |
 | Library | Select a row, search for a different file and move focus out of the field. The hidden file must never respond to a shortcut. Open the menu of an active item, then pause it from the queue. The menu must close when its actions change. Clear a filtered result and verify that the other records and all files remain. |
+| Podcasts | Subscribe to a local RSS fixture with three episodes. Check that only the latest downloads by default. Download an older episode and hide and reopen the inspector. Double-click a downloaded episode and verify that the file manager reveals it. Verify that both files appear in Podcasts, stay out of Files and survive clearing file history. Reduce the limit, cancel the confirmation and verify all files remain. |
 | Keyboard and accessibility | Press Space and Enter on the automatic update switch. Each press must toggle it once. Activate a missing file in the Library with a screen reader and verify that Details opens. |
 | Details and confirmation | Read long paths at the minimum width. Check the status appears once and destructive buttons have legible white labels in both themes. |
 | Settings and About | Reopen both windows twice. Cancel folder selection, then save a valid change and restart. Check that the same preferences appear and the version matches the installed build. |

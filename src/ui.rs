@@ -3,6 +3,7 @@ mod library;
 mod media_form;
 mod media_tools;
 mod notifications;
+mod podcasts;
 mod preferences;
 mod presentation;
 mod render;
@@ -30,10 +31,16 @@ pub use input::bind;
 use library::{
     Filter,
     Library,
+    Section,
 };
 use media_form::{
     Picker,
     Stage,
+};
+use podcasts::{
+    PodcastAct,
+    PodcastSheet,
+    PodcastView,
 };
 use session::{
     Exit as ExitMode,
@@ -73,6 +80,9 @@ enum Act {
     MediaPicker(Picker),
     MediaPick(Picker, usize),
     Clear,
+    LibrarySection(Section),
+    Inspector,
+    Podcast(PodcastAct),
     Filter(Filter),
     Back,
     Forward,
@@ -108,6 +118,7 @@ enum Sheet {
     Add,
     AppMenu,
     Details(Uuid),
+    Podcast(PodcastSheet),
     Menu(Uuid, Point<Pixels>),
     Confirm(Uuid, Decision),
     Quit(bool),
@@ -133,6 +144,7 @@ struct DownloadsView {
     query: Entity<TextInput>,
     search: String,
     library: Library,
+    podcast: PodcastView,
     list: ScrollHandle,
     message: Option<String>,
     message_id: usize,
@@ -183,7 +195,7 @@ impl DownloadsView {
             let text = field.read(cx).content.trim().to_lowercase();
             if view.search != text {
                 view.search = text;
-                view.reset_results();
+                view.reset_results(cx);
             }
             cx.notify();
         })
@@ -223,6 +235,7 @@ impl DownloadsView {
             query,
             search: String::new(),
             library: Library::default(),
+            podcast: PodcastView::new(cx),
             list: ScrollHandle::new(),
             message: None,
             message_id: 0,
@@ -233,6 +246,10 @@ impl DownloadsView {
 
     fn history(&self) -> bool {
         self.surface == Surface::History
+    }
+
+    fn podcasts(&self) -> bool {
+        self.history() && self.library.section == Section::Podcasts
     }
 
     fn activate(&mut self, w: &mut Window, cx: &mut Context<Self>) {
@@ -359,6 +376,9 @@ impl DownloadsView {
             .filter(|id| state.get(*id).is_none())
             .and_then(|id| self.rows().iter().position(|row| row.id == id));
         let previous = std::mem::replace(&mut self.state, state);
+        if !std::sync::Arc::ptr_eq(&previous.podcasts, &self.state.podcasts) {
+            self.ensure_episode(cx);
+        }
         if self.history()
             && self
                 .selected
@@ -405,7 +425,11 @@ impl DownloadsView {
         }
         cx.notify();
     }
-    fn reset_results(&mut self) {
+    fn reset_results(&mut self, cx: &mut Context<Self>) {
+        if self.podcasts() {
+            self.reset_podcasts(cx);
+            return;
+        }
         self.selected = None;
         self.library
             .list
@@ -413,15 +437,24 @@ impl DownloadsView {
     }
 
     fn matches(&self, d: &Download) -> bool {
-        self.library.filter.includes(d.status)
+        d.podcast.is_none()
+            && self.library.filter.includes(d.status)
             && library::matches_search(&self.search, &d.name, &d.domain)
     }
 
     fn reveal_download(&mut self, id: Uuid, w: &mut Window, cx: &mut Context<Self>) {
         let Some(d) = self.state.get(id) else { return };
+        if d.podcast.is_some() {
+            if let Some((show, key)) = self.podcast_job(id) {
+                self.reveal_episode(show, key, w, cx);
+            }
+            return;
+        }
         self.library.reveal_status(d.status);
         let matches = library::matches_search(&self.search, &d.name, &d.domain);
         self.dismiss(w, cx);
+        self.show_library_section(Section::Files, w, cx);
+        self.library.inspector = true;
         if !matches {
             // Keep the search observer from resetting the new selection.
             self.search.clear();
@@ -433,6 +466,9 @@ impl DownloadsView {
 
     fn rows(&self) -> Vec<&Download> {
         if self.history() {
+            if self.podcasts() {
+                return Vec::new();
+            }
             return self
                 .state
                 .downloads
@@ -465,6 +501,26 @@ impl DownloadsView {
             self.toast(e.to_string(), cx)
         }
     }
+
+    fn show_library_section(&mut self, section: Section, w: &mut Window, cx: &mut Context<Self>) {
+        if self.library.section == section {
+            return;
+        }
+        self.library.section = section;
+        self.search.clear();
+        self.query.update(cx, |q, cx| {
+            q.set_placeholder(
+                if section == Section::Podcasts {
+                    "Search Episodes"
+                } else {
+                    "Search Downloads"
+                },
+                cx,
+            );
+            q.set(String::new(), w, cx);
+        });
+        self.reset_results(cx);
+    }
     fn toast(&mut self, text: impl Into<String>, cx: &mut Context<Self>) {
         self.message = Some(text.into());
         self.message_id += 1;
@@ -492,6 +548,7 @@ impl DownloadsView {
     }
     fn dismiss(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.library.pending_clear.clear();
+        self.podcast.pending = None;
         if matches!(
             self.sheet,
             Some(Sheet::Add | Sheet::Updates | Sheet::Quit(_))
@@ -536,12 +593,21 @@ impl DownloadsView {
                 self.dismiss(w, cx);
                 shell::dispatch(event, cx);
             }
-            Filter(_) | Back | Forward if self.history() => {
-                self.library.navigate(a);
-                self.reset_results();
+            LibrarySection(section) if self.history() => {
+                self.show_library_section(section, w, cx);
                 self.focus.focus(w, cx);
             }
-            ClearHistory if self.history() && self.sheet.is_none() => {
+            Inspector if self.history() => {
+                self.library.inspector = !self.library.inspector;
+                self.load_cover(cx);
+            }
+            Podcast(action) if self.podcasts() => self.podcast_act(action, w, cx),
+            Filter(_) | Back | Forward if self.history() && !self.podcasts() => {
+                self.library.navigate(a);
+                self.reset_results(cx);
+                self.focus.focus(w, cx);
+            }
+            ClearHistory if self.history() && !self.podcasts() && self.sheet.is_none() => {
                 self.library.pending_clear = self
                     .rows()
                     .into_iter()
@@ -645,7 +711,7 @@ impl DownloadsView {
             Menu(id) => {
                 self.selected = Some(id);
                 let x = if self.history() {
-                    w.mouse_position().x.max(px(160.))
+                    w.mouse_position().x.max(px(64.))
                 } else {
                     w.viewport_size().width
                 };
@@ -654,7 +720,12 @@ impl DownloadsView {
             }
             Details(id) => {
                 self.selected = Some(id);
-                self.sheet = Some(Sheet::Details(id));
+                if self.history() {
+                    self.dismiss(w, cx);
+                    self.library.inspector = true;
+                } else {
+                    self.sheet = Some(Sheet::Details(id));
+                }
                 self.focus.focus(w, cx);
             }
             Copy(id) | CopyPath(id) => {
@@ -679,7 +750,11 @@ impl DownloadsView {
                 };
                 let decision = match a {
                     Row(_) if d.status != Status::Completed || d.missing => {
-                        self.sheet = Some(Sheet::Details(id));
+                        if self.history() {
+                            self.library.inspector = true;
+                        } else {
+                            self.sheet = Some(Sheet::Details(id));
+                        }
                         None
                     }
                     Delete(_) => Some(if d.status.queued() {
@@ -688,7 +763,14 @@ impl DownloadsView {
                         Decision::Remove
                     }),
                     Main(_) if d.status == Status::Canceled || d.missing => {
-                        if !d.folder.is_dir()
+                        if let Some((show, key)) = self.podcast_job(id) {
+                            self.send(
+                                Command::Podcast(brook::podcast::Action::Download { show, key }),
+                                cx,
+                            );
+                        } else if d.podcast.is_some() {
+                            self.toast("This episode is unavailable", cx);
+                        } else if !d.folder.is_dir()
                             || d.media.is_some() && !self.session.read(cx).media_installed
                         {
                             self.session
@@ -712,7 +794,7 @@ impl DownloadsView {
                         None
                     }
                     _ if d.status == Status::Completed => {
-                        if let Err(e) = desktop::open(&d.path(), matches!(a, Main(_)), cx) {
+                        if let Err(e) = desktop::reveal(&d.path(), cx) {
                             self.toast(e, cx)
                         }
                         None
@@ -817,9 +899,10 @@ impl DownloadsView {
     fn key(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
         let k = e.keystroke.key.as_str();
         let m = e.keystroke.modifiers;
-        let editing = [&self.url, &self.folder, &self.query]
-            .iter()
-            .any(|t| t.read(cx).focus_handle(cx).is_focused(w));
+        let editing = self.podcast.field_focused(w, cx)
+            || [&self.url, &self.folder, &self.query]
+                .iter()
+                .any(|t| t.read(cx).focus_handle(cx).is_focused(w));
         let modifier = if cfg!(target_os = "macos") {
             m.platform
         } else {
@@ -875,6 +958,9 @@ impl DownloadsView {
                 return;
             }
             "escape" if self.sheet.is_some() => Act::Dismiss,
+            "escape" if self.podcasts() && self.podcast.shows_menu => {
+                Act::Podcast(PodcastAct::ToggleShows)
+            }
             "escape" if self.history() => {
                 if self.query.read(cx).content.is_empty() {
                     self.close(w, cx);
@@ -910,8 +996,39 @@ impl DownloadsView {
                     return;
                 }
             }
+            "enter"
+                if matches!(
+                    self.sheet,
+                    Some(Sheet::Podcast(
+                        PodcastSheet::Subscribe
+                            | PodcastSheet::Defaults
+                            | PodcastSheet::Configure(_)
+                    ))
+                ) && self.podcast.ready_for_enter(w, cx) =>
+            {
+                Act::Podcast(PodcastAct::Submit)
+            }
             _ if self.sheet.is_some() => return,
             "up" | "down" if editing && self.query.read(cx).composing() => return,
+            "up" | "down" if self.podcasts() => {
+                self.step_episode(k == "up", w, cx);
+                cx.stop_propagation();
+                return;
+            }
+            "enter" if self.podcasts() && self.focus.is_focused(w) => {
+                if self
+                    .podcast_selection()
+                    .and_then(|(_, e)| e.download)
+                    .and_then(|id| self.state.get(id))
+                    .is_some_and(|d| d.status == Status::Completed && !d.missing && !d.inaccessible)
+                {
+                    Act::Podcast(PodcastAct::Primary)
+                } else if !self.library.inspector {
+                    Act::Inspector
+                } else {
+                    return;
+                }
+            }
             "up" | "down" => {
                 let rows = self.rows();
                 if rows.is_empty() {

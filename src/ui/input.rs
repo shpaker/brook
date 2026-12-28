@@ -317,6 +317,11 @@ impl TextInput {
     pub(super) fn composing(&self) -> bool {
         self.marked_range.is_some()
     }
+
+    pub(super) fn set_placeholder(&mut self, label: &'static str, cx: &mut Context<Self>) {
+        self.placeholder = label.into();
+        cx.notify();
+    }
 }
 
 impl EntityInputHandler for TextInput {
