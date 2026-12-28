@@ -1,4 +1,4 @@
-"""Publish exactly one verified set of archives for a squash commit on main."""
+"""Plan and publish a manual release from a fixed snapshot of main."""
 
 import argparse
 import hashlib
@@ -9,7 +9,7 @@ import re
 import subprocess
 
 from package import SUFFIXES
-from version import check, read_version
+from version import category, git, next_version, read_version, release_commit
 
 UPDATE_KEY = Path(__file__).resolve().parents[2] / "assets" / "update.pub"
 
@@ -29,15 +29,55 @@ def changelog(pr):
     return notes or pr["title"]
 
 
-def release_tag(pr, base, version, initial_pr):
-    if str(pr["number"]) == initial_pr:
-        if version != "0.2.0" or base != version or not pr["title"].startswith("ci: "):
-            raise ValueError("The initial release must keep version 0.2.0")
-    else:
-        check(base, pr["title"], version)
-        if base == version:
-            return None
-    return f"v{version}"
+def release_source(tag, head):
+    """Old tags are on main. New tags add exactly one version-only commit."""
+    if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag):
+        raise ValueError(f"Unexpected stable release tag: {tag}")
+    commit = git("rev-parse", "--verify", f"refs/tags/{tag}^{{commit}}")
+    if read_version(commit) != tag[1:]:
+        raise ValueError(f"Cargo version does not match {tag}")
+    if git("merge-base", commit, head) == commit:
+        return commit
+    parent = git("rev-parse", f"{commit}^")
+    if git("merge-base", parent, head) != parent or release_commit(parent, tag[1:]) != commit:
+        raise ValueError(f"{tag} does not describe a release from this main history")
+    return parent
+
+
+def plan(head, bump):
+    base = api("releases/latest")["tag_name"]
+    source = release_source(base, head)
+    log = git("log", "--first-parent", "--reverse", "--format=%H %s", f"{source}..{head}")
+    changes = [line.split(" ", 1) for line in log.splitlines()]
+    version = next_version(base[1:], (title for _, title in changes), bump)
+    if version == base[1:]:
+        print(f"No release for {len(changes)} new commits since {base} ({bump})")
+        return base, "", "", changes
+    commit = release_commit(head, version)
+    print(f"{base} -> v{version} ({len(changes)} commits at {head})")
+    return base, f"v{version}", commit, changes
+
+
+def release_notes(changes):
+    groups = {name: [] for name in (
+        "Breaking changes", "Features", "Bug fixes", "Performance", "Maintenance"
+    )}
+    for sha, title in changes:
+        prs = api(f"commits/{sha}/pulls")
+        pr = next((p for p in prs if p["merged_at"] and p["merge_commit_sha"] == sha
+                   and p["base"]["ref"] == "main"), None)
+        if pr:
+            note = f"{changelog(pr)} ([#{pr['number']}]({pr['html_url']}))"
+        else:
+            note = f"{title} ({sha[:7]})"
+        # A manually edited squash subject can differ from the checked PR title.
+        try:
+            group = category(title)
+        except ValueError:
+            group = "Maintenance"
+        groups[group].append("- " + note.replace("\n", "\n  "))
+    return "\n\n".join(f"### {name}\n\n" + "\n".join(notes)
+                         for name, notes in groups.items() if notes)
 
 
 def checksums(directory, version, *, signing=False):
@@ -83,7 +123,9 @@ def ensure_tag(tag, sha):
             if existing["object"]["sha"] != sha:
                 raise ValueError(f"{tag} already points to another commit")
             return
-    api("git/refs", "-f", f"ref={ref}", "-f", f"sha={sha}")
+    # The version-only commit exists locally. Push just its tag, without force.
+    subprocess.run(["git", "-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential",
+                    "push", "origin", f"{sha}:{ref}"], check=True)
 
 
 def find_release(tag):
@@ -91,7 +133,7 @@ def find_release(tag):
     return next((r for page in pages for r in page if r["tag_name"] == tag), None)
 
 
-def publish(pr, sha, tag, directory):
+def publish(changes, sha, tag, directory):
     hashes = checksums(directory, tag[1:])
     expected = {name: f"sha256:{digest}" for name, digest in hashes.items()}
     ensure_tag(tag, sha)
@@ -106,9 +148,7 @@ def publish(pr, sha, tag, directory):
     if not release:
         notes = f"""## What's changed
 
-{changelog(pr)}
-
-[PR #{pr['number']}]({pr['html_url']})
+{release_notes(changes)}
 
 ## Downloads
 
@@ -135,25 +175,24 @@ Verify `SHA256SUMS.sig` using Brook's update key before checking your archive ag
 
 def main():
     parser = argparse.ArgumentParser()
-    mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--plan", action="store_true", help="Only report the tag to GitHub Actions")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--plan", action="store_true", help="Plan a release without publishing")
     mode.add_argument("--sign", metavar="TAG", help="Sign the verified release archives")
+    mode.add_argument("--publish", nargs=3, metavar=("BASE", "TAG", "COMMIT"))
     args = parser.parse_args()
     if args.sign:
         if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", args.sign):
             raise ValueError("Invalid release tag")
         checksums(Path("dist"), args.sign[1:], signing=True)
         return
-    sha = os.environ["GITHUB_SHA"]
-    pr, = (pr for pr in api(f"commits/{sha}/pulls")
-           if pr["merged_at"] and pr["merge_commit_sha"] == sha and pr["base"]["ref"] == "main")
-    tag = release_tag(pr, read_version(f"{sha}^"), read_version(sha),
-                      os.environ.get("INITIAL_PR", ""))
+    base, tag, commit, changes = plan(os.environ["GITHUB_SHA"], os.environ["BUMP"])
     if args.plan:
         with open(os.environ["GITHUB_OUTPUT"], "a") as out:
-            print(f"tag={tag or ''}", file=out)
-    elif tag:
-        publish(pr, sha, tag, Path("dist"))
+            print(f"base={base}\ntag={tag}\ncommit={commit}", file=out)
+    elif not tag or args.publish != [base, tag, commit]:
+        raise ValueError("The release plan changed during the build. Start a new run.")
+    else:
+        publish(changes, commit, tag, Path("dist"))
 
 
 if __name__ == "__main__":
