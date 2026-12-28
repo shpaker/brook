@@ -30,19 +30,21 @@ The engine tests passed on Linux. A local fixture confirmed that a second origin
 Brook shows a countdown when a server limits downloads and resumes gradually when the wait ends.
 ```
 
-The coordinator and reviewer check the problem and result, review entry point and risk, test evidence and standalone release note. The release script extracts Changelog and falls back to the title for missing or empty notes.
+The coordinator and reviewer check the problem and result, review entry point and risk, test evidence and standalone release note. The release script groups all changes by type and links each PR. It uses the Changelog paragraph, falling back to the PR title or the commit subject if no PR is available.
 
 ## Versioning
 
-Use English Conventional Commits with an imperative lowercase subject and no trailing period. Keep the PR title when squashing. Only the title determines the version change.
+Use English Conventional Commits with an imperative lowercase subject and no trailing period. Keep the PR title when squashing. Leave Brook's version unchanged in both Cargo.toml and Cargo.lock. The required version check validates the title and both files.
 
-| Title | Result from 0.2.0 |
-| --- | --- |
-| `fix(http): retry interrupted downloads`, `perf: reduce memory usage` | 0.2.1 |
-| `feat: add download queue` | 0.3.0 |
-| `refactor(db)!: remove legacy profiles` | 0.3.0 before 1.0, major increment thereafter |
-| build, chore, ci, docs, refactor, revert, style or test without a breaking change | No release |
+To publish, open **Actions → CI and release → Run workflow**, select `main` and choose a version bump. The default `auto` takes the largest change across all squash commits since the last published stable release and applies it once.
 
-The version check compares Cargo.toml and Cargo.lock with the base commit and PR title. For same-repository branches the version workflow commits the calculated version. Fetch that commit before pushing again. Refresh the branch after other merges. Fork contributors can use cargo-edit's `cargo set-version` or edit the manifest and run `cargo check` to refresh the lockfile. Commit both files.
+| Commit subject | Automatic bump | Result from 0.7.1 |
+| --- | --- | --- |
+| `fix(http): retry interrupted downloads`, `perf: reduce memory usage` | Patch | 0.7.2 |
+| `feat: add download queue` | Minor | 0.8.0 |
+| `refactor(db)!: remove legacy profiles` | Minor before 1.0, major thereafter | 0.8.0 |
+| build, chore, ci, docs, refactor, revert, style or test without a breaking change | None | No release on their own |
 
-After checks on main pass, eligible squash commits produce a tag and [signed release](docs/architecture.md#releases).
+Choose `patch`, `minor` or `major` to override the automatic calculation, including for maintenance releases. If a squash subject violates the title rules, `auto` stops. Review the changes and select an explicit bump to include that commit under Maintenance. With no new commits, every mode skips publication.
+
+A successful run publishes a [signed release](docs/architecture.md#releases). Check out its tag to build that version locally. Builds from `main` report the version checked into the branch.

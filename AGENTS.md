@@ -6,6 +6,7 @@ Brook is a desktop download manager. Keep one Cargo package and one application 
 
 - Read the affected code and check the working tree first. State assumptions that change behavior or risk. Resolve ambiguity from the project where possible and ask when the remaining choice matters.
 - For nontrivial changes, define the observable result and how to verify it. Reproduce a bug before fixing it. For refactors, compare behavior before and after.
+- When you find a bug in a third-party package or application, report it explicitly to the user in chat, even if a workaround lets you continue. Name the affected software, its version if known and the impact. Distinguish suspected causes from confirmed bugs.
 - Use the simplest change that covers the agreed cases. Reuse existing patterns. Avoid speculative features, configuration and abstractions.
 - Keep the diff focused. Preserve unrelated work and comments. Remove leftovers introduced by your own changes. Review the diff, run the relevant checks and fix failures. Report any unverified behavior.
 
