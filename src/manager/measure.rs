@@ -49,13 +49,13 @@ fn measure_verification() {
         let mut times = Vec::new();
         for _ in 0..5 {
             let now = Instant::now();
-            files::verify(&mut p, Some(total), &stop).unwrap();
+            files::verify(&p, Some(total), &stop).unwrap();
             times.push(now.elapsed());
         }
         times.sort();
         p.saved.retain(|i, _| i % 2 == 0);
         let now = Instant::now();
-        files::verify(&mut p, Some(total), &stop).unwrap();
+        files::verify(&p, Some(total), &stop).unwrap();
         println!(
             "size={size} MiB writes+hash+sync={write:?} syncs={} full={:?} half={:?}",
             plan.count(),

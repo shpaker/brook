@@ -161,27 +161,6 @@ async fn recover_each_boundary() {
 }
 
 #[tokio::test]
-async fn interrupted_migration_is_atomic() {
-    let root = profile();
-    drop(DownloadManager::open_in(root.path()).unwrap());
-    let path = root.path().join("brook.db");
-    Connection::open(&path)
-        .unwrap()
-        .execute_batch("DROP TABLE file_ops; PRAGMA user_version=4;")
-        .unwrap();
-    terminate(root.path(), "", "migration", false).await;
-    let version = || {
-        Connection::open(&path)
-            .unwrap()
-            .query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))
-            .unwrap()
-    };
-    assert_eq!(version(), 4);
-    drop(DownloadManager::open_in(root.path()).unwrap());
-    assert_eq!(version(), 5);
-}
-
-#[tokio::test]
 async fn replaced_target_is_not_completed() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))

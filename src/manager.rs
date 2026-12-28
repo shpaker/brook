@@ -141,11 +141,11 @@ impl DownloadManager {
         Self::start(Some(folder.into()))
     }
     fn start(root: Option<PathBuf>) -> Result<Self> {
-        let (db, settings, jobs) = Db::open(root)?;
+        let (db, settings, jobs, podcasts) = Db::open(root)?;
         let (tx, rx) = mpsc::unbounded_channel();
         let (events, reports) = mpsc::unbounded_channel();
         let snapshot = Snapshot {
-            podcasts: Arc::new(db.podcasts(&jobs)?),
+            podcasts: Arc::new(podcasts),
             downloads: Downloads::new(&jobs),
             folder: settings.folder.clone(),
             window: settings.window,
@@ -585,7 +585,7 @@ impl Core {
             let reset = matches!(cmd, Restart(_));
             ensure!(!d.needs_restart || reset, "Restart confirmation required");
             if matches!(cmd, Retry(_)) {
-                self.jobs[idx].view.attempts = self.jobs[idx].view.attempts.map(|n| n + 1);
+                self.jobs[idx].view.attempts += 1;
             }
             self.start(id, reset)?;
         } else if matches!(cmd, Pause(_) | Cancel(_)) && d.status.queued() {
@@ -821,7 +821,7 @@ impl Core {
                 d.saved = 0;
                 d.parts = 0;
                 d.elapsed_ms = 0;
-                d.attempts = d.attempts.map(|n| n + 1);
+                d.attempts += 1;
                 r.previous = 0;
                 r.restart = false;
             }

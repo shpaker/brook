@@ -16,6 +16,8 @@ Choose the archive for your platform from [GitHub Releases](https://github.com/s
 
 The macOS bundle has an ad hoc signature and no Developer ID notarization. Windows builds lack Authenticode signatures. Gatekeeper or SmartScreen may warn or block launch. Linux builds target Ubuntu 24.04 with X11 or Wayland, XCB, xkbcommon, Fontconfig, ALSA and a compatible graphics driver. Use `ldd ./brook` to check shared libraries.
 
+**Profile format change.** Brook now requires database version 7. Earlier profiles stay untouched and cannot be opened by this build. Finish pending downloads in the earlier version before switching. To start fresh without moving the old profile, set `BROOK_APP_DIR` to a new directory when launching Brook.
+
 ## Using the tray
 
 Click the icon again, press Esc on the queue or switch to another app to hide the panel. Downloads continue with all windows closed. The icon shows whether the queue is idle, active, paused or needs attention. Right-click the icon or use **⋯** in the header to see the active count, total speed and shortcuts.
@@ -75,15 +77,13 @@ Choose **Nothing**, **Latest**, **Several** or **All episodes** when subscribing
 
 Brook removes an older automatic download only after saving its replacement. Manual downloads and episodes marked **Keep episode** stay outside the limit. Reducing the limit shows how many files would be removed and asks for confirmation. Brook marks unavailable downloads as kept when you reduce the limit, so reconnecting a drive cannot trigger an unexpected deletion. Finish or cancel pending downloads before unsubscribing. Unsubscribing keeps files by default and offers to remove automatic downloads.
 
-Saving podcast settings or adding a subscription upgrades the local profile to version 7. Earlier versions of Brook cannot open the upgraded profile.
-
 ### Public video and audio
 
 Paste a link to a single public post. Brook recognizes common media links locally. On first use, choose **Install media tools** to download the [optional components](docs/media-tools.md). Once installed, pasting a recognized link starts analysis. If Brook suggested a link from the clipboard, choose **Analyze media** to start.
 
 Choose **Video** for the best available quality or select a resolution. **Audio** offers the original audio, MP3 or M4A. **Advanced** shows available variants for the current choice. Choose **Download** to add one file to the queue. Site support depends on yt-dlp and can change. Brook does not import browser cookies. Sign-in, live streams, photo galleries and playlist downloads are outside this feature.
 
-One media download runs at a time. **Resume** checks the original link and saved bytes. Some sites require retransmitting the saved prefix to check it. A separate audio track and final assembly may need to run again. Allow room for the source tracks and the assembled file. The first media job requires profile version 6 or later. Brook upgrades older profiles automatically.
+One media download runs at a time. **Resume** checks the original link and saved bytes. Some sites require retransmitting the saved prefix to check it. A separate audio track and final assembly may need to run again. Allow room for the source tracks and the assembled file.
 
 ### Rate limits for file downloads
 
@@ -114,7 +114,7 @@ target/release/brook --version
 cargo test --locked --no-default-features
 ```
 
-On macOS, `just app` builds a locally signed `target/release/Brook.app`. Run `just check` for formatting, Clippy and tests. Set `BROOK_APP_DIR` to isolate a test profile. Only one instance can own each profile. Brook backs up supported v1 profiles before importing them.
+On macOS, `just app` builds a locally signed `target/release/Brook.app`. Run `just check` for formatting, Clippy and tests. Set `BROOK_APP_DIR` to isolate a test profile. Only one instance can own each profile.
 
 Read the [architecture](docs/architecture.md), [desktop frontend](docs/frontend.md), [chunking rules](docs/chunking.md), [recovery model](docs/resume.md), [audit](docs/audit.md) and [contribution guide](CONTRIBUTING.md).
 

@@ -1,5 +1,4 @@
-//! A feed refresh and all jobs it selects commit together. Until the first
-//! subscription change, ordinary profiles remain readable by older Brook.
+//! A feed refresh and all jobs it selects commit together.
 use std::collections::HashSet;
 
 use anyhow::{
@@ -25,14 +24,7 @@ use crate::files::PodcastFile;
 use crate::podcast::Library;
 
 impl Db {
-    pub(crate) fn podcasts(&self, jobs: &[Job]) -> Result<Library> {
-        if self
-            .conn
-            .pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))?
-            < 7
-        {
-            return Ok(Library::default());
-        }
+    pub(super) fn podcasts(&self, jobs: &[Job]) -> Result<Library> {
         let data: String =
             self.conn
                 .query_row("SELECT data FROM podcasts WHERE id=1", [], |r| r.get(0))?;
@@ -71,13 +63,6 @@ impl Db {
         delete: &[Uuid],
     ) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
-        if tx.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))? < 7 {
-            tx.execute_batch(
-                "CREATE TABLE podcasts(id INTEGER PRIMARY KEY CHECK(id=1), data TEXT NOT NULL);
-                 CREATE TABLE podcast_files(id TEXT PRIMARY KEY, data TEXT NOT NULL, retired INTEGER NOT NULL DEFAULT 0);
-                 PRAGMA user_version=7;",
-            )?;
-        }
         for job in add.iter().rev() {
             save(&tx, job)?;
         }
@@ -95,11 +80,13 @@ impl Db {
             tx.execute("DELETE FROM downloads WHERE id=?", [&key])?;
             tx.execute("DELETE FROM podcast_files WHERE id=? AND retired=0", [&key])?;
         }
-        tx.execute(
-            "INSERT INTO podcasts VALUES(1,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data
-             WHERE data<>excluded.data",
-            [serde_json::to_string(library)?],
-        )?;
+        ensure!(
+            tx.execute(
+                "UPDATE podcasts SET data=? WHERE id=1",
+                [serde_json::to_string(library)?],
+            )? == 1,
+            "Missing podcast library"
+        );
         tx.commit()?;
         Ok(())
     }
@@ -116,13 +103,6 @@ impl Db {
     }
 
     pub(crate) fn retired_podcasts(&self) -> Result<Vec<(Uuid, PodcastFile)>> {
-        if self
-            .conn
-            .pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))?
-            < 7
-        {
-            return Ok(Vec::new());
-        }
         let mut query = self.conn.prepare(
             "SELECT id,data FROM podcast_files
              WHERE retired=1 AND id NOT IN (SELECT id FROM downloads)",

@@ -1,6 +1,6 @@
 # Persistence and recovery
 
-[SQLite](../src/db.rs) stores settings, download records and pending file operations. Brook takes an exclusive profile lock. It backs up supported v1 profiles as brook-v1-*.db.bak before [import](../src/db/legacy.rs). A transaction upgrades v4 to v5. Older builds cannot open a v5 profile. Unknown schemas are rejected. The [profile tests](../tests/profile.rs) exercise three historical layouts.
+Brook takes an exclusive profile lock. It creates the entire [SQLite schema](../src/db.rs) in one transaction on first use, including download records, settings, subscriptions and pending file operations. Only version 7 is supported. If initialization is interrupted, the next launch can retry on an empty database. [Profile tests](../tests/profile.rs) check that unsupported databases remain untouched.
 
 ## Checkpoints
 
@@ -10,13 +10,11 @@ Live counters include in-flight bytes. Pausing keeps the sum of confirmed ranges
 
 ## Resuming
 
-Brook validates ownership, size and chunk indices and checks saved hashes before resuming. Old profiles without digests acquire a baseline on first verification. Changes made before that baseline cannot be detected from those profiles.
+Brook validates ownership, size and chunk indices and checks saved hashes before resuming.
 
 Combining [HTTP ranges](https://www.rfc-editor.org/rfc/rfc9110.html#section-15.3.7.3) requires the same final URL, length and strong ETag. Each request uses If-Match. Brook requires a matching 206 response, validator, bounds and body length. On 412 it drains writers. If no chunks are confirmed it probes again and uses one stream, even if the validator changes. After confirmed progress, a changed source requires an explicit restart. Interrupted single streams with received data also need confirmation.
 
 ## Media checkpoints
-
-The first media job and the transition from schema 5 to 6 commit together. Older builds must refuse the profile because they would otherwise interpret a media page as a direct file.
 
 Pause stops the helper group and saves the synchronized primary track's identity, length and digest. Resume verifies that file and matches the item and selected formats against fresh metadata. For an unchanged direct URL with a strong ETag, a range request must return the expected validator and byte range. Only a digest of the resolved URL is retained. For a new URL, fragmented media or a source without a validator, Brook compares the entire saved prefix before appending. A mismatch leaves the checkpoint in place for an explicit restart. Unsynchronized bytes left by a crash also require confirmation.
 

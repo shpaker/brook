@@ -792,7 +792,7 @@ impl DownloadsView {
                 "—".into()
             },
         ));
-        fields.push(("Attempts", d.attempts.map_or("—".into(), |n| n.to_string())));
+        fields.push(("Attempts", d.attempts.to_string()));
         let mut stats = div().flex().flex_col().gap(px(2.));
         for (key, value) in fields {
             stats = stats.child(

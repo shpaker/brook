@@ -101,10 +101,10 @@ impl Transfer {
         let res = self.download(job, policy, restart).await;
         self.send(Event::End(res))
     }
-    async fn verify(&self, mut part: PartialFile, total: Option<u64>) -> Result<PartialFile> {
+    async fn verify(&self, part: PartialFile, total: Option<u64>) -> Result<PartialFile> {
         let stop = self.stop.subscribe();
         tokio::task::spawn_blocking(move || {
-            files::verify(&mut part, total, &stop).context(files::InvalidPartial)?;
+            files::verify(&part, total, &stop).context(files::InvalidPartial)?;
             Ok(part)
         })
         .await?

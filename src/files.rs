@@ -213,15 +213,13 @@ impl PodcastFile {
         &self.output.path
     }
 
-    pub(crate) fn discard(mut self, stop: &tokio::sync::watch::Receiver<bool>) -> Result<()> {
-        let p = &mut self.output;
+    pub(crate) fn discard(self, stop: &tokio::sync::watch::Receiver<bool>) -> Result<()> {
+        let p = &self.output;
         ensure!(
             p.path.canonicalize()? == p.path
                 && p.complete
                 && p.valid_map(Some(self.len))
-                && p.is_complete()
-                && (p.plan.is_some() || p.stream_hash.is_some())
-                && p.saved.values().all(|v| !v.is_empty()),
+                && p.is_complete(),
             "Unverified podcast file"
         );
         verify(p, Some(self.len), stop)?;
@@ -397,11 +395,9 @@ pub(crate) fn owned_name(id: Uuid, path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
         return false;
     };
-    name.ends_with(".data.brook")
-        || name
-            .strip_prefix(&format!(".{id}-"))
-            .and_then(|tail| tail.strip_suffix(".brook"))
-            .is_some_and(|nonce| Uuid::parse_str(nonce).is_ok())
+    name.strip_prefix(&format!(".{id}-"))
+        .and_then(|tail| tail.strip_suffix(".brook"))
+        .is_some_and(|nonce| Uuid::parse_str(nonce).is_ok())
 }
 
 pub(crate) fn check(part: &PartialFile, len: Option<u64>) -> Result<()> {
@@ -410,14 +406,14 @@ pub(crate) fn check(part: &PartialFile, len: Option<u64>) -> Result<()> {
 }
 
 pub(crate) fn verify(
-    part: &mut PartialFile,
+    part: &PartialFile,
     len: Option<u64>,
     stop: &tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
     let mut file = checked_open(&part.path, part.identity, len, false)?;
     if let Some(plan) = part.plan {
         let mut buf = vec![0; 128 * 1024];
-        for (&idx, digest) in &mut part.saved {
+        for (&idx, digest) in &part.saved {
             let range = plan.range(idx).context("Invalid chunk number")?;
             let mut left = range.end - range.start;
             file.seek(SeekFrom::Start(range.start))?;
@@ -430,10 +426,6 @@ pub(crate) fn verify(
                 left -= n as u64;
             }
             let actual = h.finalize().to_hex();
-            if digest.is_empty() && part.path.to_string_lossy().ends_with(".data.brook") {
-                // Older profiles only tracked which chunks had been synced.
-                *digest = actual.to_string();
-            }
             ensure!(actual.as_str() == digest, "Saved chunk changed");
         }
     } else if let Some(digest) = &part.stream_hash {
@@ -672,7 +664,7 @@ pub(crate) fn recover_published(job: &Job) -> Result<bool> {
         target.identity = file_id::get_file_id(&target.path)?;
     }
     let (_, stop) = tokio::sync::watch::channel(false);
-    verify(&mut target, job.view.total, &stop)?;
+    verify(&target, job.view.total, &stop)?;
     Ok(true)
 }
 

@@ -1,4 +1,14 @@
+use std::collections::BTreeMap;
 use std::fs;
+use std::io::{
+    Read,
+    Write,
+};
+use std::path::{
+    Path,
+    PathBuf,
+};
+use std::time::Duration;
 
 use brook::{
     DownloadManager,
@@ -9,108 +19,120 @@ use rusqlite::{
     Connection,
     params,
 };
+use serde_json::{
+    Value,
+    json,
+};
 use tempfile::tempdir;
 
-fn legacy(path: &std::path::Path, revision: u8) -> Connection {
-    let db = Connection::open(path.join("brook.db")).unwrap();
-    db.execute_batch(include_str!("fixtures/v1.sql")).unwrap();
-    if revision == 0 {
-        db.execute_batch(
-            "DROP TRIGGER trg_bump_activity_status_changes;
-             DROP TRIGGER trg_bump_activity_piece_insert;
-             DROP TRIGGER trg_bump_activity_piece_finish;
-             DROP TRIGGER trg_bump_activity_attempt_insert;
-             DROP TRIGGER trg_bump_activity_attempt_finish;
-             DROP INDEX idx_files_last_activity;
-             ALTER TABLE files DROP COLUMN last_activity_at;",
-        )
-        .unwrap();
-    }
-    db.execute_batch("PRAGMA user_version=1;PRAGMA journal_mode=WAL;
-    INSERT INTO statuses VALUES ('pending'),('running'),('paused'),('retrying'),('done'),('failed'),('cancelled');
-    INSERT INTO reason_codes VALUES ('network'),('timeout'),('http_4xx'),('http_5xx'),('source_mutated'),('disk_full'),('invalid_response'),('cancelled_by_user'),('unknown');").unwrap();
-    if revision == 2 {
-        db.execute("INSERT INTO reason_codes VALUES ('file_missing')", [])
-            .unwrap();
-    }
-    db
+#[test]
+fn fresh_profile_reopens_with_saved_settings() {
+    let dir = tempdir().unwrap();
+    let folder = dir.path().join("downloads");
+    let config = dir.path().join("brook.yaml");
+    fs::write(
+        &config,
+        format!("download:\n  default_dir: {}\n", folder.display()),
+    )
+    .unwrap();
+    drop(DownloadManager::open_in(dir.path()).unwrap());
+    let db = Connection::open(dir.path().join("brook.db")).unwrap();
+    assert_eq!(
+        db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
+            .unwrap(),
+        7
+    );
+    drop(db);
+    fs::remove_file(config).unwrap();
+    let m = DownloadManager::open_in(dir.path()).unwrap();
+    let state = m.updates.borrow();
+    assert_eq!(state.folder, folder);
+    assert!(state.downloads.is_empty());
+    assert!(state.podcasts.shows.is_empty());
 }
 
 #[test]
-fn three_v1_layouts_keep_progress_and_history() {
-    for v in 0..3 {
-        let dir = tempdir().unwrap();
-        let db = legacy(dir.path(), v);
-        let id = Uuid::new_v4();
-        let history = Uuid::new_v4();
-        let extra = if v == 0 { "" } else { "1," };
-        let folder = dir.path().to_str().unwrap();
-        db.execute(&format!("INSERT INTO files VALUES (?,'https://example.org/a',?,'a','running',1,{extra}20,8,'\"v1\"',null,null,1)"),params![id.to_string(),folder]).unwrap();
-        db.execute(&format!("INSERT INTO files VALUES (?,'https://example.org/b',?,'b',?,2,{extra}22,8,null,null,null,1)"),params![history.to_string(),folder,if v==2{"failed"}else{"done"}]).unwrap();
-        db.execute(
-            "INSERT INTO status_changes VALUES ('a',?,'done',null,null,10)",
-            [history.to_string()],
-        )
-        .unwrap();
-        if v == 2 {
-            db.execute(
-                "INSERT INTO status_changes VALUES ('b',?,'failed','file_missing',null,20)",
-                [history.to_string()],
-            )
-            .unwrap();
-        }
-        db.execute("INSERT INTO pieces VALUES ('one',?1,0,'done',1,1),('two',?1,1,'pending',1,null),('three',?1,2,'done',1,1)",[id.to_string()]).unwrap();
-        fs::write(dir.path().join("a.data.brook"), b"AAAABBBB00000000EEEE").unwrap();
-        fs::write(
-            dir.path().join("brook.yaml"),
-            format!("download:\n  default_dir: {folder}\n"),
-        )
-        .unwrap();
-        for _ in 0..2 {
-            let m = DownloadManager::open_in(dir.path()).unwrap();
-            let state = m.updates.borrow();
-            assert_eq!(state.folder, dir.path());
-            let task = state.get(id).unwrap();
-            assert_eq!(task.status, Status::Interrupted);
-            assert_eq!((task.bytes, task.saved, task.parts), (12, 2, 3));
-            let done = state.get(history).unwrap();
-            assert_eq!(done.status, Status::Completed);
-            assert_eq!(done.finished, Some(10));
-        }
-        let backups: Vec<_> = fs::read_dir(dir.path())
-            .unwrap()
-            .map(|e| e.unwrap().path())
-            .filter(|p| p.extension().is_some_and(|s| s == "bak"))
-            .collect();
-        assert_eq!(backups.len(), 1);
-        let backup = Connection::open(&backups[0]).unwrap();
-        assert_eq!(
-            backup
-                .query_row("SELECT COUNT(*) FROM files", [], |r| r.get::<_, i64>(0))
-                .unwrap(),
-            2
-        );
-    }
-}
-#[test]
-fn unknown_database_is_untouched() {
-    for version in [0, 1, 2, 3, 99] {
+fn unsupported_database_is_untouched() {
+    for version in [0, 1, 2, 3, 4, 5, 6, 7, 99] {
         let root = tempdir().unwrap();
         let p = root.path().join("brook.db");
+        if version != 7 {
+            drop(DownloadManager::open_in(root.path()).unwrap());
+        }
         let db = Connection::open(&p).unwrap();
-        db.execute_batch(&format!(
-            "CREATE TABLE other(id TEXT);PRAGMA user_version={version}"
-        ))
-        .unwrap();
+        if version == 7 {
+            db.execute("CREATE TABLE unrelated(id TEXT)", []).unwrap();
+        }
+        db.pragma_update(None, "user_version", version).unwrap();
         drop(db);
         let before = fs::read(&p).unwrap();
-        assert!(DownloadManager::open_in(root.path()).is_err());
+        assert!(
+            DownloadManager::open_in(root.path()).is_err(),
+            "version {version}"
+        );
         assert_eq!(fs::read(&p).unwrap(), before);
     }
 }
 
+fn insert_job(
+    folder: &Path,
+    id: Uuid,
+    name: &str,
+    url: &str,
+    status: Status,
+    total: u64,
+    partial: Value,
+) {
+    let job = json!({
+        "view": {
+            "id": id, "name": name, "folder": folder, "url": url,
+            "domain": url::Url::parse(url).unwrap().host_str().unwrap(),
+            "status": status, "created": 1, "finished": (status == Status::Completed).then_some(2),
+            "total": total, "bytes": if status == Status::Completed { total } else { 0 },
+            "parts": 0, "saved": 0, "attempts": 1, "elapsed_ms": 0, "needs_restart": false
+        },
+        "partial": partial
+    });
+    let db = Connection::open(folder.join("brook.db")).unwrap();
+    db.execute(
+        "INSERT INTO downloads VALUES (?,?)",
+        params![id.to_string(), job.to_string()],
+    )
+    .unwrap();
+}
+
+// Write a synced checkpoint directly so tests can model a process exit between transactions.
+fn checkpoint(
+    folder: &Path,
+    url: &str,
+    status: Status,
+    size: usize,
+    chunks: impl IntoIterator<Item = (Vec<u8>, bool)>,
+) -> (Uuid, PathBuf) {
+    drop(DownloadManager::open_in(folder).unwrap());
+    let id = Uuid::new_v4();
+    let path = folder.join(format!(".{id}-{}.brook", Uuid::new_v4()));
+    let mut file = fs::File::create(&path).unwrap();
+    let mut saved = BTreeMap::new();
+    for (i, (bytes, done)) in chunks.into_iter().enumerate() {
+        file.write_all(&bytes).unwrap();
+        if done {
+            saved.insert(i, blake3::hash(&bytes).to_hex().to_string());
+        }
+    }
+    file.sync_all().unwrap();
+    let total = file.metadata().unwrap().len();
+    let partial = json!({
+        "path": path, "identity": file_id::get_file_id(&path).unwrap(), "source": url,
+        "etag": "\"stable\"", "plan": {"size": size, "total": total},
+        "saved": saved, "complete": false, "single_on_restart": false
+    });
+    insert_job(folder, id, "disk.iso", url, status, total, partial);
+    (id, path)
+}
+
 #[tokio::test]
-async fn migrated_sparse_map_requests_only_the_missing_24_ranges() {
+async fn sparse_map_requests_only_the_missing_24_ranges() {
     resume_sparse(8).await;
 }
 
@@ -121,12 +143,6 @@ async fn resume_sparse_gib() {
 }
 
 async fn resume_sparse(size: usize) {
-    use std::io::{
-        Read,
-        Write,
-    };
-    use std::time::Duration;
-
     use wiremock::matchers::method;
     use wiremock::{
         Mock,
@@ -137,30 +153,12 @@ async fn resume_sparse(size: usize) {
     let root = tempdir().unwrap();
     let server = MockServer::start().await;
     let url = format!("{}/disk.iso", server.uri());
-    let id = Uuid::new_v4();
     let total = 64 * size;
-    let mut partial = fs::File::create(root.path().join("disk.iso.data.brook")).unwrap();
-    let db = legacy(root.path(), 2);
-    db.execute("INSERT INTO files VALUES (?1,?2,?3,'disk.iso','paused',1,1,?4,?5,'\"stable\"',null,null,1)",
-        params![id.to_string(),url,root.path().to_str().unwrap(),total as i64,size as i64]).unwrap();
-    for i in 0..64 {
+    let chunks = (0..64).map(|i| {
         let done = (1..=5).contains(&(i % 8));
-        partial
-            .write_all(&vec![if done { i as u8 + 1 } else { 0 }; size])
-            .unwrap();
-        db.execute(
-            "INSERT INTO pieces VALUES (?1,?2,?3,?4,1,NULL)",
-            params![
-                i.to_string(),
-                id.to_string(),
-                i as i64,
-                if done { "done" } else { "pending" }
-            ],
-        )
-        .unwrap();
-    }
-    drop(db);
-    drop(partial);
+        (vec![if done { i + 1 } else { 0 }; size], done)
+    });
+    let (id, _) = checkpoint(root.path(), &url, Status::Paused, size, chunks);
     Mock::given(method("GET"))
         .respond_with(move |r: &Request| {
             let range = r.headers["range"].to_str().unwrap();
@@ -181,7 +179,7 @@ async fn resume_sparse(size: usize) {
         .expect(25)
         .mount(&server)
         .await;
-    // Migrate, close the profile and verify the next opening before resuming.
+    // Reopening must keep the paused checkpoint idle until the explicit resume.
     drop(DownloadManager::open_in(root.path()).unwrap());
     assert!(server.received_requests().await.unwrap().is_empty());
     let mut m = DownloadManager::open_in(root.path()).unwrap();
@@ -218,35 +216,21 @@ async fn resume_sparse(size: usize) {
 async fn crash_after_last_chunk_finishes_offline() {
     let dir = tempdir().unwrap();
     let server = wiremock::MockServer::start().await;
-    let db = legacy(dir.path(), 2);
-    let id = Uuid::new_v4();
-    db.execute(
-        "INSERT INTO files VALUES (?1,?2,?3,'a','running',1,1,6,4,'\"v1\"',null,null,1)",
-        params![id.to_string(), server.uri(), dir.path().to_str().unwrap()],
-    )
-    .unwrap();
-    db.execute(
-        "INSERT INTO pieces VALUES ('one',?1,0,'done',1,1),('two',?1,1,'done',1,1)",
-        [id.to_string()],
-    )
-    .unwrap();
-    drop(db);
-    fs::write(dir.path().join("a.data.brook"), b"ABCDEF").unwrap();
-    drop(DownloadManager::open_in(dir.path()).unwrap());
-
-    // Simulate the last Saved transaction committing just before the process died.
-    let db = Connection::open(dir.path().join("brook.db")).unwrap();
-    db.execute(
-        "UPDATE downloads SET data=json_set(data,'$.partial.complete',json('false'),
-         '$.view.status','Downloading')",
-        [],
-    )
-    .unwrap();
-    drop(db);
+    let (id, _) = checkpoint(
+        dir.path(),
+        &format!("{}/disk.iso", server.uri()),
+        Status::Downloading,
+        4,
+        [(b"ABCD".to_vec(), true), (b"EF".to_vec(), true)],
+    );
     let mut m = DownloadManager::open_in(dir.path()).unwrap();
+    assert_eq!(
+        m.updates.borrow().get(id).unwrap().status,
+        Status::Interrupted
+    );
     assert_eq!(m.updates.borrow().get(id).unwrap().bytes, 6);
     m.send(brook::Command::Resume(id)).unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+    tokio::time::timeout(Duration::from_secs(3), async {
         while m.updates.borrow().get(id).unwrap().status != Status::Completed {
             m.updates.changed().await.unwrap();
         }
@@ -254,73 +238,59 @@ async fn crash_after_last_chunk_finishes_offline() {
     .await
     .unwrap();
     assert!(server.received_requests().await.unwrap().is_empty());
-    assert_eq!(fs::read(dir.path().join("a")).unwrap(), b"ABCDEF");
+    assert_eq!(fs::read(dir.path().join("disk.iso")).unwrap(), b"ABCDEF");
+}
+
+fn two_downloads(folder: &Path) -> (Uuid, PathBuf) {
+    let (id, path) = checkpoint(
+        folder,
+        "https://example.org/disk.iso",
+        Status::Paused,
+        4,
+        [(b"ABCD".to_vec(), true), (b"0000".to_vec(), false)],
+    );
+    insert_job(
+        folder,
+        Uuid::new_v4(),
+        "finished",
+        "https://example.org/finished",
+        Status::Completed,
+        8,
+        Value::Null,
+    );
+    (id, path)
 }
 
 #[tokio::test]
-async fn legacy_temp_name_cannot_claim_a_completed_download() {
+async fn partial_cannot_claim_a_completed_download() {
     let dir = tempdir().unwrap();
-    let db = legacy(dir.path(), 2);
-    let id = Uuid::new_v4();
-    let file = dir.path().join("a.data.brook");
-    fs::write(&file, b"finished").unwrap();
-    db.execute(
-        "INSERT INTO files VALUES
-         (?1,'https://example.org/a',?2,'a','paused',1,1,8,4,'\"v1\"',null,null,1),
-         (?3,'https://example.org/b',?2,'a.data.brook','done',2,2,8,4,null,null,null,1)",
-        params![
-            id.to_string(),
-            dir.path().to_str().unwrap(),
-            Uuid::new_v4().to_string()
-        ],
-    )
-    .unwrap();
-    db.execute(
-        "INSERT INTO pieces VALUES ('one',?1,0,'done',1,1),('two',?1,1,'pending',1,null)",
-        [id.to_string()],
-    )
-    .unwrap();
-    drop(db);
+    let (id, path) = two_downloads(dir.path());
+    fs::hard_link(&path, dir.path().join("finished")).unwrap();
     let mut m = DownloadManager::open_in(dir.path()).unwrap();
+    assert!(m.updates.borrow().get(id).unwrap().needs_restart);
     m.send(brook::Command::Cancel(id)).unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+    tokio::time::timeout(Duration::from_secs(3), async {
         while m.updates.borrow().get(id).unwrap().status != Status::Canceled {
             m.updates.changed().await.unwrap();
         }
     })
     .await
     .unwrap();
-    assert_eq!(fs::read(file).unwrap(), b"finished");
+    assert_eq!(fs::read(path).unwrap(), b"ABCD0000");
+    assert_eq!(fs::read(dir.path().join("finished")).unwrap(), b"ABCD0000");
 }
 
 #[test]
 fn out_of_bounds_chunk_is_isolated_without_rewriting_the_profile() {
     let dir = tempdir().unwrap();
-    let db = legacy(dir.path(), 2);
-    let id = Uuid::new_v4();
-    db.execute(
-        "INSERT INTO files VALUES
-         (?1,'https://example.org/a',?2,'a','paused',1,1,8,4,'\"v1\"',null,null,1),
-         (?3,'https://example.org/b',?2,'b','done',2,2,8,4,null,null,null,1)",
-        params![
-            id.to_string(),
-            dir.path().to_str().unwrap(),
-            Uuid::new_v4().to_string()
-        ],
-    )
-    .unwrap();
-    db.execute(
-        "INSERT INTO pieces VALUES ('one',?1,0,'done',1,1),('two',?1,1,'pending',1,null)",
-        [id.to_string()],
-    )
-    .unwrap();
-    let path = dir.path().join("a.data.brook");
-    fs::write(&path, b"ABCD0000").unwrap();
-    drop(db);
-    drop(DownloadManager::open_in(dir.path()).unwrap());
+    let (id, path) = two_downloads(dir.path());
     let db = Connection::open(dir.path().join("brook.db")).unwrap();
-    db.execute("UPDATE downloads SET data=json_set(data,'$.partial.saved',json('{\"2\":\"\"}')) WHERE id=?",
-        [id.to_string()]).unwrap();
+    let invalid = json!({"2": blake3::hash(b"ABCD").to_hex().to_string()}).to_string();
+    db.execute(
+        "UPDATE downloads SET data=json_set(data,'$.partial.saved',json(?)) WHERE id=?",
+        params![invalid, id.to_string()],
+    )
+    .unwrap();
     let m = DownloadManager::open_in(dir.path()).unwrap();
     let state = m.updates.borrow();
     assert_eq!(state.downloads.len(), 2);
@@ -333,5 +303,62 @@ fn out_of_bounds_chunk_is_isolated_without_rewriting_the_profile() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(raw, r#"{"2":""}"#);
+    assert_eq!(raw, invalid);
+}
+
+#[test]
+fn complete_stream_without_a_digest_cannot_be_published() {
+    for linked in [false, true] {
+        let dir = tempdir().unwrap();
+        let (id, path) = two_downloads(dir.path());
+        let target = dir.path().join("disk.iso");
+        if linked {
+            fs::hard_link(&path, &target).unwrap();
+        }
+        let db = Connection::open(dir.path().join("brook.db")).unwrap();
+        db.execute(
+            "UPDATE downloads SET data=json_set(data,'$.partial.plan',NULL,
+             '$.partial.saved',json('{}'),'$.partial.complete',json('true')) WHERE id=?",
+            [id.to_string()],
+        )
+        .unwrap();
+        drop(db);
+        let m = DownloadManager::open_in(dir.path()).unwrap();
+        let state = m.updates.borrow();
+        let item = state.get(id).unwrap();
+        assert!(item.needs_restart);
+        assert_ne!(item.status, Status::Completed);
+        assert_eq!(fs::read(path).unwrap(), b"ABCD0000");
+        assert_eq!(target.exists(), linked);
+    }
+}
+
+#[test]
+fn incomplete_profile_is_rejected_before_file_cleanup() {
+    for damage in ["DELETE FROM podcasts", "DROP TABLE podcast_files"] {
+        let dir = tempdir().unwrap();
+        drop(DownloadManager::open_in(dir.path()).unwrap());
+        let database = dir.path().join("brook.db");
+        let db = Connection::open(&database).unwrap();
+        let owner = Uuid::new_v4();
+        let file = dir
+            .path()
+            .join(format!(".{owner}-{}.brook", Uuid::new_v4()));
+        fs::write(&file, b"saved").unwrap();
+        db.execute(
+            "INSERT INTO file_ops VALUES (?,?,?)",
+            params![
+                serde_json::to_string(&file).unwrap(),
+                owner.to_string(),
+                serde_json::to_string(&file_id::get_file_id(&file).unwrap()).unwrap()
+            ],
+        )
+        .unwrap();
+        db.execute_batch(damage).unwrap();
+        drop(db);
+        let before = fs::read(&database).unwrap();
+        assert!(DownloadManager::open_in(dir.path()).is_err());
+        assert_eq!(fs::read(file).unwrap(), b"saved");
+        assert_eq!(fs::read(database).unwrap(), before);
+    }
 }

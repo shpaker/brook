@@ -132,7 +132,7 @@ fn media_profiles_recover_published_episodes_and_pending_retirement() {
             break opened.unwrap();
         }
     };
-    let (db, _, _) = open();
+    let (db, _, _, _) = open();
     let mut video = Download::new("https://example.test/clip".parse().unwrap(), dir.clone());
     video.media = Some(Selection::test_video());
     db.save(&Job {
@@ -160,8 +160,8 @@ fn media_profiles_recover_published_episodes_and_pending_retirement() {
     job.view.bytes = 5;
     db.replace(&job, None).unwrap();
     drop(db);
-    let (db, _, jobs) = open();
-    assert_eq!(db.podcasts(&jobs).unwrap().shows.len(), 1);
+    let (db, _, jobs, library) = open();
+    assert_eq!(library.shows.len(), 1);
     let job = jobs.iter().find(|j| j.view.id == key).unwrap();
     assert_eq!(job.view.status, Status::Completed);
     assert!(jobs.iter().any(|j| j.view.media.is_some()));
@@ -170,7 +170,7 @@ fn media_profiles_recover_published_episodes_and_pending_retirement() {
     db.save_podcasts(&Library::default(), &[], &HashSet::from([key]), &[key])
         .unwrap();
     drop(db);
-    let (db, _, jobs) = open();
+    let (db, _, jobs, _) = open();
     assert_eq!(jobs.len(), 1);
     let mut retired = db.retired_podcasts().unwrap();
     assert_eq!(retired.len(), 1);
